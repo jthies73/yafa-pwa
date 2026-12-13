@@ -1,388 +1,185 @@
 import { describe, it, expect } from "vitest";
-import { DEFAULT_RPE_MATRIX } from "../../db/rpeMatrix";
-import type {
-  DoubleProgressionParams,
-  LinearProgressionParams,
-  TopSetProgressionParams,
-} from "../../db/types";
-import { matrixPct, roundToLoadable, weightFromE1rm } from "../matrix";
-import { solveReps } from "../calculator";
-import { prescribeExercise } from "../prescription";
+import { defaultSlotConfig } from "../../config/progression";
+import { resolveRpeMatrix, roundToLoadable, weightFromE1rm } from "../matrix";
+import { applyFocusProfile } from "../periodization";
+import {
+  deriveBackoffWeight,
+  deriveBackoffWeightFromFraction,
+  prescribeExercise,
+} from "../prescription";
 
-const M = DEFAULT_RPE_MATRIX;
+const M = resolveRpeMatrix();
 
-const LINEAR: LinearProgressionParams = {
-  targetSets: 3,
-  targetReps: 5,
-  targetRpe: 8,
-  rpeCeiling: 9,
-  weightIncrement: 2.5,
-  incrementUnit: "kg",
-  fatigueReduction: 0,
-  fatigueReductionUnit: "kg",
-};
-
-describe("prescribeExercise — linear", () => {
-  it("renders N straight sets at the matrix-derived weight", () => {
-    const p = prescribeExercise({
-      exerciseId: "ex",
-      model: "linear",
-      params: LINEAR,
-      rpeCeiling: 9,
-      effectiveC1rm: 120,
+describe("prescribeExercise", () => {
+  it("prescribes straight sets from c1RM at (targetReps, targetRpe)", () => {
+    const cfg = applyFocusProfile(
+      defaultSlotConfig("straight", {
+        targetSets: 4,
+        targetReps: 5,
+        targetRpe: 8,
+      }),
+      null,
+    );
+    const rx = prescribeExercise({
+      exerciseId: "squat",
+      config: cfg,
+      c1rm: 100,
       matrix: M,
     });
-    expect(p.sets).toHaveLength(3);
-    expect(p.sets[0]).toEqual({
+
+    expect(rx.setStructure).toBe("straight");
+    expect(rx.c1rm).toBe(100);
+    expect(rx.sets).toHaveLength(4);
+    for (const s of rx.sets) {
+      expect(s).toEqual({
+        reps: 5,
+        rpe: 8,
+        weight: 79, // 100 * 0.79
+        role: "straight",
+      });
+    }
+  });
+
+  it("prescribes cold start (c1rm == null) with null weights and explicit reps", () => {
+    const straight = applyFocusProfile(
+      defaultSlotConfig("straight", {
+        targetSets: 3,
+        targetReps: 8,
+        targetRpe: 8,
+      }),
+      null,
+    );
+    const rxStraight = prescribeExercise({
+      exerciseId: "bench",
+      config: straight,
+      c1rm: null,
+      matrix: M,
+    });
+    expect(
+      rxStraight.sets.every(
+        (s) => s.weight === null && s.reps === 8 && s.rpe === 8,
+      ),
+    ).toBe(true);
+
+    const topset = applyFocusProfile(
+      defaultSlotConfig("topset_backoff", {
+        targetReps: 5,
+        targetRpe: 8.5,
+        backOffSets: 2,
+        backOffReps: 6,
+        percentageDrop: 10,
+      }),
+      null,
+    );
+    const rxTop = prescribeExercise({
+      exerciseId: "deadlift",
+      config: topset,
+      c1rm: null,
+      matrix: M,
+    });
+    expect(rxTop.sets).toHaveLength(3);
+    expect(rxTop.sets[0]).toEqual({
+      reps: 5,
+      rpe: 8.5,
+      weight: null,
+      role: "top",
+    });
+    expect(rxTop.sets[1]).toEqual({
+      reps: 6,
+      rpe: null,
+      weight: null,
+      role: "backoff",
+      provisional: true,
+      backoffFraction: 0.9,
+    });
+  });
+
+  it("prescribes topset_backoff with explicit backOffReps, null RPE, and provisional weight", () => {
+    const cfg = applyFocusProfile(
+      defaultSlotConfig("topset_backoff", {
+        targetReps: 5,
+        targetRpe: 8,
+        backOffSets: 3,
+        backOffReps: 5,
+        percentageDrop: 10,
+      }),
+      null,
+    );
+    const rx = prescribeExercise({
+      exerciseId: "squat",
+      config: cfg,
+      c1rm: 150,
+      matrix: M,
+    });
+
+    const expectedTop = roundToLoadable(weightFromE1rm(M, 150, 5, 8)); // 118.5
+    const expectedBack = roundToLoadable(expectedTop * 0.9); // 106.7
+    expect(rx.sets).toHaveLength(4);
+    expect(rx.sets[0]).toEqual({
       reps: 5,
       rpe: 8,
-      weight: roundToLoadable(weightFromE1rm(M, 120, 5, 8)),
-      role: "straight",
+      weight: expectedTop,
+      role: "top",
     });
-    expect(p.c1rm).toBe(120);
+    for (const bo of rx.sets.slice(1)) {
+      expect(bo).toEqual({
+        reps: 5,
+        rpe: null,
+        weight: expectedBack,
+        role: "backoff",
+        provisional: true,
+        backoffFraction: 0.9,
+      });
+    }
   });
 
-  it("cold start: weight null, reps/rpe present", () => {
-    const p = prescribeExercise({
-      exerciseId: "ex",
-      model: "linear",
-      params: LINEAR,
-      rpeCeiling: 9,
-      effectiveC1rm: null,
-      matrix: M,
-    });
-    expect(p.sets.every((s) => s.weight === null)).toBe(true);
-    expect(p.sets[0].reps).toBe(5);
-    expect(p.c1rm).toBeNull();
-  });
-
-  it("caps the load at the ceiling but keeps the displayed RPE at target", () => {
-    const capped = prescribeExercise({
-      exerciseId: "ex",
-      model: "linear",
-      params: { ...LINEAR, targetRpe: 9.5 },
-      rpeCeiling: 9,
-      effectiveC1rm: 120,
-      matrix: M,
-    });
-    expect(capped.sets[0].rpe).toBe(9.5); // target shown
-    expect(capped.sets[0].weight).toBe(
-      roundToLoadable(weightFromE1rm(M, 120, 5, 9)), // load at the ceiling
+  it("applies bodyweight offset in total-load space (including negative assistance & back-offs)", () => {
+    // Pull-up: total c1RM = 100 kg, bodyweight offset = 80 kg
+    // 5 @ RPE 8 → total 79 kg → added −1 kg (assistance)
+    const straight = applyFocusProfile(
+      defaultSlotConfig("straight", {
+        targetSets: 3,
+        targetReps: 5,
+        targetRpe: 8,
+      }),
+      null,
     );
-  });
-
-  it("no cap when target is at/under the ceiling", () => {
-    const p = prescribeExercise({
-      exerciseId: "ex",
-      model: "linear",
-      params: LINEAR,
-      rpeCeiling: 9,
-      effectiveC1rm: 120,
+    const rx = prescribeExercise({
+      exerciseId: "pullup",
+      config: straight,
+      c1rm: 100,
       matrix: M,
+      bodyweightOffsetKg: 80,
     });
-    expect(p.sets[0].weight).toBe(
-      roundToLoadable(weightFromE1rm(M, 120, 5, 8)),
+    expect(rx.sets[0].weight).toBe(-1);
+
+    // Top-set + back-off: total c1RM = 150, bwOffset = 80
+    // Top 5 @ RPE 8 → total 118.5 → added 38.5
+    // Back-off −10% of TOTAL (118.5 × 0.9 = 106.65) → added 26.65 → 26.7
+    const topset = applyFocusProfile(
+      defaultSlotConfig("topset_backoff", {
+        targetReps: 5,
+        targetRpe: 8,
+        backOffSets: 2,
+        backOffReps: 5,
+        percentageDrop: 10,
+      }),
+      null,
     );
-  });
-});
-
-describe("prescribeExercise — double", () => {
-  const DOUBLE: DoubleProgressionParams = {
-    targetSets: 3,
-    minReps: 6,
-    maxReps: 10,
-    targetRpe: 8,
-    rpeCeiling: 9,
-    weightIncrement: 2.5,
-    incrementUnit: "kg",
-    fatigueReduction: 0,
-    fatigueReductionUnit: "kg",
-  };
-
-  it("shows the cursor reps and anchors weight at minReps", () => {
-    const p = prescribeExercise({
-      exerciseId: "ex",
-      model: "double",
-      params: DOUBLE,
-      rpeCeiling: 9,
-      effectiveC1rm: 100,
-      doubleRepCursor: 7,
+    const rxTop = prescribeExercise({
+      exerciseId: "pullup",
+      config: topset,
+      c1rm: 150,
       matrix: M,
+      bodyweightOffsetKg: 80,
     });
-    expect(p.sets[0].reps).toBe(7); // cursor
-    expect(p.sets[0].weight).toBe(
-      roundToLoadable(weightFromE1rm(M, 100, DOUBLE.minReps, DOUBLE.targetRpe)),
-    );
+    expect(rxTop.sets[0].weight).toBe(38.5);
+    expect(rxTop.sets[1].weight).toBe(26.7);
   });
 
-  it("weight is identical across cursor values (constant load cycle)", () => {
-    const w = (cursor: number) =>
-      prescribeExercise({
-        exerciseId: "ex",
-        model: "double",
-        params: DOUBLE,
-        rpeCeiling: 9,
-        effectiveC1rm: 100,
-        doubleRepCursor: cursor,
-        matrix: M,
-      }).sets[0].weight;
-    expect(w(6)).toBe(w(10));
-  });
-
-  it("defaults the cursor to minReps when absent", () => {
-    const p = prescribeExercise({
-      exerciseId: "ex",
-      model: "double",
-      params: DOUBLE,
-      rpeCeiling: 9,
-      effectiveC1rm: 100,
-      matrix: M,
-    });
-    expect(p.sets[0].reps).toBe(6);
-  });
-});
-
-describe("prescribeExercise — top set", () => {
-  const TOPSET: TopSetProgressionParams = {
-    topSetTargetReps: 5,
-    topSetTargetRpe: 8,
-    rpeCeiling: 9,
-    backOffSets: 2,
-    backOffRpe: 7,
-    percentageDrop: 10,
-    weightIncrement: 2.5,
-    incrementUnit: "kg",
-    fatigueReduction: 0,
-    fatigueReductionUnit: "kg",
-  };
-
-  it("renders a top set plus dropped back-offs carrying the back-off RPE", () => {
-    const p = prescribeExercise({
-      exerciseId: "ex",
-      model: "topset_backoff",
-      params: TOPSET,
-      rpeCeiling: 9,
-      effectiveC1rm: 120,
-      matrix: M,
-    });
-    expect(p.sets).toHaveLength(3);
-    const top = p.sets[0];
-    expect(top.role).toBe("top");
-    expect(p.sets[1].role).toBe("backoff");
-    expect(p.sets[1].rpe).toBe(TOPSET.backOffRpe);
-    expect(p.sets[1].weight).toBe(
-      roundToLoadable((top.weight as number) * 0.9),
-    );
-  });
-
-  it("derives back-off reps from the back-off RPE + drop (not a fixed count)", () => {
-    const at = (backOffRpe: number) =>
-      prescribeExercise({
-        exerciseId: "ex",
-        model: "topset_backoff",
-        params: { ...TOPSET, backOffRpe },
-        rpeCeiling: 9,
-        effectiveC1rm: 120,
-        matrix: M,
-      }).sets[1].reps;
-
-    // Exact: reps solved against the dropped %-of-1RM at the back-off RPE.
-    const backPct =
-      matrixPct(M, TOPSET.topSetTargetReps, TOPSET.topSetTargetRpe) * 0.9;
-    expect(at(7)).toBe(solveReps(M, 1, backPct, 7));
-    // Within the matrix domain, and higher target RPE → more reps at the same load.
-    expect(at(7)).toBeGreaterThanOrEqual(1);
-    expect(at(9)).toBeLessThanOrEqual(10);
-    expect(at(9)).toBeGreaterThanOrEqual(at(7));
-  });
-
-  it("cold start: weights null but reps are still derived and the drop fraction carried", () => {
-    const p = prescribeExercise({
-      exerciseId: "ex",
-      model: "topset_backoff",
-      params: TOPSET,
-      rpeCeiling: 9,
-      effectiveC1rm: null,
-      matrix: M,
-    });
-    expect(p.sets.every((s) => s.weight === null)).toBe(true);
-    // Reps derive from the matrix ratio, so they render even without a c1RM.
-    expect(p.sets[1].reps).toBeGreaterThanOrEqual(1);
-    expect(p.sets[1].reps).toBe(p.sets[2].reps);
-    // The fraction lets the tracker fill back-off weights once the cold-start
-    // top set is logged (its demonstrated weight × fraction).
-    expect(p.sets[1].backoffFraction).toBe(0.9);
-    expect(p.sets[2].backoffFraction).toBe(0.9);
-  });
-
-  it("fatigue reduction renders every set from the reduced anchor", () => {
-    const p = prescribeExercise({
-      exerciseId: "ex",
-      model: "topset_backoff",
-      params: TOPSET,
-      rpeCeiling: 9,
-      effectiveC1rm: 120,
-      fatigueReduction: 12,
-      matrix: M,
-    });
-    const top = roundToLoadable(weightFromE1rm(M, 108, 5, 8));
-    expect(p.sets[0].weight).toBe(top);
-    expect(p.sets[1].weight).toBe(roundToLoadable(top * 0.9));
-    // The reported anchor stays unreduced; the reduction is echoed alongside.
-    expect(p.c1rm).toBe(120);
-    expect(p.fatigueReduction).toBe(12);
-  });
-});
-
-describe("prescribeExercise — fatigue reduction", () => {
-  it("subtracts from the anchor before the matrix lookup (linear)", () => {
-    const p = prescribeExercise({
-      exerciseId: "ex",
-      model: "linear",
-      params: LINEAR,
-      rpeCeiling: 9,
-      effectiveC1rm: 120,
-      fatigueReduction: 10,
-      matrix: M,
-    });
-    expect(p.sets[0].weight).toBe(
-      roundToLoadable(weightFromE1rm(M, 110, 5, 8)),
-    );
-    expect(p.c1rm).toBe(120);
-    expect(p.fatigueReduction).toBe(10);
-  });
-
-  it("cold start ignores the reduction and does not echo it", () => {
-    const p = prescribeExercise({
-      exerciseId: "ex",
-      model: "linear",
-      params: LINEAR,
-      rpeCeiling: 9,
-      effectiveC1rm: null,
-      fatigueReduction: 10,
-      matrix: M,
-    });
-    expect(p.sets.every((s) => s.weight === null)).toBe(true);
-    expect(p.fatigueReduction).toBeUndefined();
-  });
-
-  it("a reduction at/over the anchor clamps the load to 0, not negative", () => {
-    const p = prescribeExercise({
-      exerciseId: "ex",
-      model: "linear",
-      params: LINEAR,
-      rpeCeiling: 9,
-      effectiveC1rm: 100,
-      fatigueReduction: 150,
-      matrix: M,
-    });
-    expect(p.sets[0].weight).toBe(0);
-  });
-
-  it("absent/zero reduction leaves the prescription untouched", () => {
-    const base = prescribeExercise({
-      exerciseId: "ex",
-      model: "linear",
-      params: LINEAR,
-      rpeCeiling: 9,
-      effectiveC1rm: 120,
-      matrix: M,
-    });
-    const zero = prescribeExercise({
-      exerciseId: "ex",
-      model: "linear",
-      params: LINEAR,
-      rpeCeiling: 9,
-      effectiveC1rm: 120,
-      fatigueReduction: 0,
-      matrix: M,
-    });
-    expect(zero).toEqual(base);
-    expect(zero.fatigueReduction).toBeUndefined();
-  });
-});
-
-describe("prescribeExercise — bodyweight offset", () => {
-  it("subtracts the offset AFTER the matrix lookup, rounding in added space", () => {
-    const offset = 73.17; // deliberately off the 0.1 loadable grid
-    const p = prescribeExercise({
-      exerciseId: "ex",
-      model: "linear",
-      params: LINEAR,
-      rpeCeiling: 9,
-      effectiveC1rm: 120,
-      matrix: M,
-      bodyweightOffsetKg: offset,
-    });
-    expect(p.sets[0].weight).toBe(
-      roundToLoadable(weightFromE1rm(M, 120, 5, 8) - offset),
-    );
-    // The anchor reported stays the total-space c1RM.
-    expect(p.c1rm).toBe(120);
-  });
-
-  it("does NOT clamp a negative added weight (assistance)", () => {
-    const p = prescribeExercise({
-      exerciseId: "ex",
-      model: "linear",
-      params: LINEAR,
-      rpeCeiling: 9,
-      effectiveC1rm: 80, // total capacity below the bodyweight share
-      matrix: M,
-      bodyweightOffsetKg: 90,
-    });
-    expect(p.sets[0].weight).toBeLessThan(0);
-  });
-
-  it("computes top-set back-offs in TOTAL space (drop % of total, not added)", () => {
-    const TOPSET: TopSetProgressionParams = {
-      topSetTargetReps: 5,
-      topSetTargetRpe: 8,
-      rpeCeiling: 9,
-      backOffSets: 1,
-      backOffRpe: 7,
-      percentageDrop: 10,
-      weightIncrement: 2.5,
-      incrementUnit: "kg",
-      fatigueReduction: 0,
-      fatigueReductionUnit: "kg",
-    };
-    const offset = 72;
-    const p = prescribeExercise({
-      exerciseId: "ex",
-      model: "topset_backoff",
-      params: TOPSET,
-      rpeCeiling: 9,
-      effectiveC1rm: 130,
-      matrix: M,
-      bodyweightOffsetKg: offset,
-    });
-    const top = p.sets[0].weight as number;
-    expect(p.sets[1].weight).toBe(
-      roundToLoadable((top + offset) * 0.9 - offset),
-    );
-    // A naive drop off the ADDED weight would differ — guard against it.
-    expect(p.sets[1].weight).not.toBe(roundToLoadable(top * 0.9));
-  });
-
-  it("offset 0 / absent is byte-identical to today's behavior", () => {
-    const base = prescribeExercise({
-      exerciseId: "ex",
-      model: "linear",
-      params: LINEAR,
-      rpeCeiling: 9,
-      effectiveC1rm: 120,
-      matrix: M,
-    });
-    const zero = prescribeExercise({
-      exerciseId: "ex",
-      model: "linear",
-      params: LINEAR,
-      rpeCeiling: 9,
-      effectiveC1rm: 120,
-      matrix: M,
-      bodyweightOffsetKg: 0,
-    });
-    expect(zero).toEqual(base);
+  it("deriveBackoffWeight matches live top-set → back-off derivation in total-load space", () => {
+    expect(deriveBackoffWeight(100, 10, 0)).toBe(90);
+    expect(deriveBackoffWeight(20, 10, 80)).toBe(10); // (20+80)*0.9 - 80 = 10
+    expect(deriveBackoffWeightFromFraction(20, 0.9, 80)).toBe(10);
   });
 });

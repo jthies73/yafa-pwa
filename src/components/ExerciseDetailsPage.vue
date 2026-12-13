@@ -27,9 +27,8 @@ import {
   liftSets,
   pickBodyweightAt,
 } from "../engine/bodyweight";
-import { peakImpliedE1rm } from "../engine/matrix";
+import { peakImpliedE1rm, resolveRpeMatrix } from "../engine/matrix";
 import { BODYWEIGHT_TYPE_ID } from "../db/measurements";
-import { DEFAULT_RPE_MATRIX } from "../db/rpeMatrix";
 import { TIMEFRAME_OPTIONS } from "../analytics/presentation";
 import type { Timeframe } from "../analytics/service";
 import { useWeightUnit } from "../composables/useWeightUnit";
@@ -154,7 +153,7 @@ interface HistoryRow {
 }
 
 const rows = computed<HistoryRow[]>(() => {
-  const matrix = exercise.value?.rpeMatrix ?? DEFAULT_RPE_MATRIX;
+  const matrix = resolveRpeMatrix(props.id);
   return exerciseWorkouts.value.map((w) => {
     const sets = w.exercises
       .filter((e) => e.exerciseId === props.id)
@@ -201,7 +200,6 @@ const formInitial = computed<ExerciseInput | undefined>(() => {
     primaryMuscleGroups: e.primaryMuscleGroups,
     secondaryMuscleGroups: e.secondaryMuscleGroups,
     notes: e.notes,
-    rpeMatrix: e.rpeMatrix,
     bodyweightFactor: e.bodyweightFactor,
   };
 });

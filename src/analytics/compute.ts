@@ -1,12 +1,15 @@
 import type { AnalyticsBucket, Exercise, Workout } from "../db/types";
-import { DEFAULT_RPE_MATRIX } from "../db/rpeMatrix";
 import {
   bodyweightOffsetKg,
   liftSet,
   pickBodyweightAt,
 } from "../engine/bodyweight";
-import { impliedE1rm, isQualifyingSet } from "../engine/matrix";
-import { mostRecentMonday } from "../engine/mesocycle";
+import {
+  impliedE1rm,
+  isQualifyingSet,
+  resolveRpeMatrix,
+} from "../engine/matrix";
+import { mostRecentMonday } from "../engine/periodization";
 import { WEEK_MS } from "../engine/constants";
 
 // ----------------------------------------------
@@ -280,7 +283,7 @@ export function computeWorkoutSeries(
       if (opts.metric === "workouts") continue; // only counting sessions
 
       if (opts.metric === "e1rm") {
-        const matrix = exercise.rpeMatrix ?? DEFAULT_RPE_MATRIX;
+        const matrix = resolveRpeMatrix(exercise.id);
         const offsetKg = bodyweightOffsetKg(
           exercise.bodyweightFactor,
           workoutBodyweight,

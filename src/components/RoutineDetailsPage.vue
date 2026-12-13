@@ -8,7 +8,6 @@ import type {
   Exercise,
   RoutineExercise,
   RoutineExerciseConfig,
-  ProgressionParams,
 } from "../db/types";
 import { useSortableList } from "../composables/useSortableList";
 import {
@@ -49,7 +48,7 @@ onMounted(() => {
 
     const plans = await db.plans.toArray();
     const periodized = plans.some(
-      (p) => p.routineIds.includes(r.id) && (p.mesocycle?.length ?? 0) > 0,
+      (p) => p.routineIds.includes(r.id) && p.periodizationMode !== "none",
     );
     return { routine: r, exercisesMap: eMap, periodizationEnabled: periodized };
   }).subscribe({
@@ -174,16 +173,20 @@ const toPlainConfig = (
   cfg?: RoutineExerciseConfig,
 ): RoutineExerciseConfig | undefined => {
   if (!cfg) return undefined;
-  // notes are no longer stored per routine slot — they live on the exercise
-  // (Exercise.notes) and are saved via handleSaveNotes.
   return {
-    progressionModel: cfg.progressionModel,
-    progressionParams: {
-      ...cfg.progressionParams,
-    } as unknown as ProgressionParams,
-    ...(cfg.lockedFields?.length
-      ? { lockedFields: [...cfg.lockedFields] }
+    setStructure: cfg.setStructure,
+    targetSets: cfg.targetSets,
+    targetReps: cfg.targetReps,
+    targetRpe: cfg.targetRpe,
+    ...(cfg.backOffSets !== undefined ? { backOffSets: cfg.backOffSets } : {}),
+    ...(cfg.backOffReps !== undefined ? { backOffReps: cfg.backOffReps } : {}),
+    ...(cfg.percentageDrop !== undefined
+      ? { percentageDrop: cfg.percentageDrop }
       : {}),
+    weightIncrement: cfg.weightIncrement,
+    incrementUnit: cfg.incrementUnit,
+    drivesProgression: cfg.drivesProgression,
+    periodized: cfg.periodized,
   };
 };
 
@@ -258,23 +261,19 @@ useSortableList(exerciseListEl, {
 // --- Display helpers ---
 const getProgressionLabel = (config?: RoutineExerciseConfig) => {
   if (!config) return "Not configured";
-  if (config.progressionModel === "linear") return "Linear Progression";
-  if (config.progressionModel === "double") return "Double Progression";
-  if (config.progressionModel === "topset_backoff")
-    return "Top Set + Back-Off Progression";
-  return "Custom";
+  const base =
+    config.setStructure === "topset_backoff"
+      ? "Top Set + Back-Off"
+      : "Straight Sets";
+  return config.drivesProgression ? base : `${base} · Static`;
 };
 
 const getSummary = (config?: RoutineExerciseConfig) => {
-  if (!config?.progressionParams) return "—";
-  const p = config.progressionParams as unknown as Record<string, number>;
-  if (config.progressionModel === "linear")
-    return `${p.targetSets} × ${p.targetReps}`;
-  if (config.progressionModel === "double")
-    return `${p.targetSets} × ${p.minReps}–${p.maxReps}`;
-  if (config.progressionModel === "topset_backoff")
-    return `1 × ${p.topSetTargetReps} + ${p.backOffSets}×`;
-  return "—";
+  if (!config) return "—";
+  if (config.setStructure === "topset_backoff") {
+    return `1 × ${config.targetReps} + ${config.backOffSets ?? 3}×${config.backOffReps ?? config.targetReps}`;
+  }
+  return `${config.targetSets} × ${config.targetReps}`;
 };
 </script>
 

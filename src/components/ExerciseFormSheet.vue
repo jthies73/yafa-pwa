@@ -5,7 +5,6 @@ import { BODYWEIGHT_TYPE_ID, latestEntry } from "../db/measurements";
 import { guardRepsKey } from "../utils/numericInput";
 import AppBottomSheet from "./AppBottomSheet.vue";
 import ExerciseMusclePicker from "./ExerciseMusclePicker.vue";
-import ExerciseRpeMatrixEditor from "./ExerciseRpeMatrixEditor.vue";
 import { useExerciseForm } from "../composables/useExerciseForm";
 
 const props = defineProps<{
@@ -102,14 +101,8 @@ const close = () => {
   open.value = false;
 };
 
-const matrixEditor = ref<InstanceType<typeof ExerciseRpeMatrixEditor> | null>(
-  null,
-);
-
-const save = async () => {
+const save = () => {
   if (!canSave.value) return;
-  // The matrix editor owns its own per-exercise override persistence.
-  await matrixEditor.value?.persist();
   emit("save", getFormData());
 };
 </script>
@@ -345,13 +338,6 @@ const save = async () => {
               this setting has no effect.
             </p>
           </div>
-
-          <!-- RPE Matrix (existing exercises only) -->
-          <ExerciseRpeMatrixEditor
-            ref="matrixEditor"
-            :exercise-id="exerciseId"
-            :open="open"
-          />
         </div>
 
         <!-- Page 2: Muscle Picker Component -->

@@ -6,7 +6,7 @@ import PrHighlights from "./PrHighlights.vue";
 import CalibrationSummary from "./CalibrationSummary.vue";
 import { useActiveWorkout } from "../../composables/useActiveWorkout";
 
-const { summary, calibrations, showSummary, closeSummary } = useActiveWorkout();
+const { summary, proposals, showSummary, closeSummary } = useActiveWorkout();
 
 // Dragging/ESC closes the sheet (open → false); release the held summary so
 // state never lingers between sessions.
@@ -35,7 +35,7 @@ watch(showSummary, (open) => {
     <div class="px-5 py-6 flex flex-col gap-6">
       <SummaryHero :summary="summary" />
       <PrHighlights :prs="summary.prs" />
-      <CalibrationSummary :calibrations="calibrations" />
+      <CalibrationSummary :proposals="proposals" />
     </div>
 
     <template #footer>

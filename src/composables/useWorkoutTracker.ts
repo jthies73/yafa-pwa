@@ -2,10 +2,9 @@ import { ref, watch, onScopeDispose } from "vue";
 import { getConfigSetCount } from "../utils/progression";
 import type { Set as LoggedSet, WorkoutExercise } from "../db/types";
 import type { PrescribedSet } from "../engine/prescription";
-import { DEFAULT_RPE_MATRIX } from "../db/rpeMatrix";
 import { proposeSetAdjustment, type SetAdjustment } from "../engine/adjustment";
 import { bodyweightOffsetKg } from "../engine/bodyweight";
-import { roundToLoadable } from "../engine/matrix";
+import { resolveRpeMatrix, roundToLoadable } from "../engine/matrix";
 import { useActiveWorkout, takePendingRestore } from "./useActiveWorkout";
 import { writeWorkoutSnapshot } from "./workoutPersistence";
 
@@ -379,8 +378,7 @@ export function useWorkoutTracker() {
     // Weight gates test the TOTAL load — a 0-added bodyweight set still governs.
     if (!(gReps >= 1) || !(gWeight + offset > 0) || isNaN(gRpe)) return;
 
-    const matrix =
-      exercisesMap.value[card.exerciseId]?.rpeMatrix ?? DEFAULT_RPE_MATRIX;
+    const matrix = resolveRpeMatrix(card.exerciseId);
     for (let j = 1; j < card.sets.length; j++) {
       const s = card.sets[j];
       if (isDone(s) || !s.target || s.target.weight != null) continue;
@@ -432,8 +430,7 @@ export function useWorkoutTracker() {
     const pRpe = parseFloat(prev.rpe);
     if (!(pReps >= 1) || !(pWeight + offset > 0) || isNaN(pRpe)) return null;
 
-    const matrix =
-      exercisesMap.value[card.exerciseId]?.rpeMatrix ?? DEFAULT_RPE_MATRIX;
+    const matrix = resolveRpeMatrix(card.exerciseId);
     const proposal = proposeSetAdjustment(
       matrix,
       { weight: pWeight, reps: pReps, rpe: pRpe },
@@ -489,8 +486,7 @@ export function useWorkoutTracker() {
     applyAdjustmentToSet(set, proposal);
 
     const offset = offsetFor(card);
-    const matrix =
-      exercisesMap.value[card.exerciseId]?.rpeMatrix ?? DEFAULT_RPE_MATRIX;
+    const matrix = resolveRpeMatrix(card.exerciseId);
     for (let s = setIndex + 1; s < card.sets.length; s++) {
       const cur = card.sets[s];
       if (isDone(cur) || !cur.target) continue;

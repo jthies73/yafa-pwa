@@ -8,10 +8,7 @@ import type {
   Routine,
   Exercise,
   RoutineExerciseConfig,
-  LinearProgressionParams,
-  DoubleProgressionParams,
-  TopSetProgressionParams,
-  MesocycleWeek,
+  FocusProfile,
 } from "../db/types";
 import {
   setPlanActive,
@@ -26,7 +23,8 @@ import {
   type RoutineInput,
 } from "../db/repository";
 import { FOCUS_META, FOCUS_ORDER } from "../config/periodization";
-import { mesocyclePosition } from "../engine/service";
+import { getConfigSetCount } from "../utils/progression";
+import { periodizationPosition } from "../engine/service";
 import AppFab from "./AppFab.vue";
 import PlanFormSheet from "./PlanFormSheet.vue";
 import RoutineFormSheet from "./RoutineFormSheet.vue";
@@ -92,30 +90,16 @@ const setActiveState = async () => {
 
 const getProgressionType = (config?: RoutineExerciseConfig) => {
   if (!config) return "—";
-  if (config.progressionModel === "linear") return "Linear Progression";
-  if (config.progressionModel === "double") return "Double Progression";
-  if (config.progressionModel === "topset_backoff")
-    return "Top Set + Back-Off Progression";
-  return "Custom Progression";
+  if (config.setStructure === "topset_backoff") return "Top Set + Back-Off";
+  return config.drivesProgression ? "Straight Sets" : "Straight Sets (Static)";
 };
 
 const getSetsAndReps = (config?: RoutineExerciseConfig) => {
   if (!config) return "—";
-  const { progressionModel: model, progressionParams: params } = config;
-  if (!params) return "—";
-  if (model === "linear") {
-    const p = params as LinearProgressionParams;
-    return `${p.targetSets} × ${p.targetReps}`;
+  if (config.setStructure === "topset_backoff") {
+    return `1 × ${config.targetReps} + ${config.backOffSets ?? 3} back-offs`;
   }
-  if (model === "double") {
-    const p = params as DoubleProgressionParams;
-    return `${p.targetSets} × ${p.minReps}-${p.maxReps}`;
-  }
-  if (model === "topset_backoff") {
-    const p = params as TopSetProgressionParams;
-    return `1 × ${p.topSetTargetReps} + ${p.backOffSets} back-offs`;
-  }
-  return "Custom";
+  return `${config.targetSets} × ${config.targetReps}`;
 };
 
 const handleRoutineClick = (routine: Routine) => {
@@ -167,7 +151,7 @@ watch(
     // Recompute the current week index whenever the plan changes.
     const checkCurrentWeek = async () => {
       if (plan.value?.mesocycle?.length) {
-        const pos = await mesocyclePosition(plan.value, Date.now());
+        const pos = await periodizationPosition(plan.value, Date.now());
         currentMesocycleWeekIndex.value = pos?.weekIndex ?? null;
         currentMesocycleWeekProgress.value = pos?.weekProgress;
       } else {
@@ -190,7 +174,7 @@ const openEditMesocycle = () => {
 };
 
 const handleSaveMesocycle = async (
-  weeks: MesocycleWeek[],
+  weeks: FocusProfile[],
   override?: Plan["mesocycleWeekOverride"],
 ) => {
   await setPlanMesocycle(props.id, weeks);
@@ -251,16 +235,10 @@ const onConfirm = () => {
 
 const routineStats = (routine: Routine) => {
   const exercises = routine.exercises.length;
-  const sets = routine.exercises.reduce((sum, ex) => {
-    if (!ex.config) return sum;
-    const p = ex.config.progressionParams;
-    if (ex.config.progressionModel === "topset_backoff")
-      return sum + 1 + ((p as TopSetProgressionParams).backOffSets ?? 0);
-    return (
-      sum +
-      ((p as LinearProgressionParams | DoubleProgressionParams).targetSets ?? 0)
-    );
-  }, 0);
+  const sets = routine.exercises.reduce(
+    (sum, ex) => (ex.config ? sum + getConfigSetCount(ex.config) : sum),
+    0,
+  );
   return { exercises, sets };
 };
 

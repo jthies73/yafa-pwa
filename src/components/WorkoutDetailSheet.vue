@@ -5,8 +5,11 @@ import type { PrType, WorkoutSummary } from "../analytics/summary";
 import { deleteWorkout } from "../db/repository";
 import { bodyweightAt } from "../db/measurements";
 import { bodyweightOffsetKg, liftSet } from "../engine/bodyweight";
-import { impliedE1rm, isQualifyingSet } from "../engine/matrix";
-import { DEFAULT_RPE_MATRIX } from "../db/rpeMatrix";
+import {
+  impliedE1rm,
+  isQualifyingSet,
+  resolveRpeMatrix,
+} from "../engine/matrix";
 import { useWeightUnit } from "../composables/useWeightUnit";
 import AppBottomSheet from "./AppBottomSheet.vue";
 import ConfirmDialog from "./ConfirmDialog.vue";
@@ -77,7 +80,7 @@ const setE1rm = (set: LoggedSet, exerciseId: string): number | null => {
     bodyweightOffsetKg(exercise?.bodyweightFactor, workoutBodyweight.value),
   );
   if (!isQualifyingSet(lifted)) return null;
-  const matrix = exercise?.rpeMatrix ?? DEFAULT_RPE_MATRIX;
+  const matrix = resolveRpeMatrix(exerciseId);
   const e1rm = impliedE1rm(
     matrix,
     lifted.actualWeight,

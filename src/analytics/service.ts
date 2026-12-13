@@ -59,10 +59,19 @@ export async function activeMesocycleSpec(): Promise<
   MesocycleSpec | undefined
 > {
   const plans = await db.plans.toArray();
-  const active = plans.find((p) => p.active && p.mesocycle?.length);
-  return active
-    ? { anchor: active.created_at, weeks: active.mesocycle!.length }
-    : undefined;
+  const active = plans.find((p) => p.active);
+  if (!active) return undefined;
+  if (active.periodizationMode === "block" && active.mesocycle?.length) {
+    return { anchor: active.created_at, weeks: active.mesocycle.length };
+  }
+  if (
+    active.periodizationMode === "dup" &&
+    active.deloadEveryNWeeks &&
+    active.deloadEveryNWeeks > 0
+  ) {
+    return { anchor: active.created_at, weeks: active.deloadEveryNWeeks };
+  }
+  return undefined;
 }
 
 /** Loads, filters and aggregates the series behind one configured chart. */

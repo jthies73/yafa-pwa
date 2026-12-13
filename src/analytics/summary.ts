@@ -1,5 +1,4 @@
 import type { Exercise, Set as LoggedSet, Workout } from "../db/types";
-import { DEFAULT_RPE_MATRIX } from "../db/rpeMatrix";
 import {
   bodyweightOffsetKg,
   liftSets,
@@ -14,6 +13,7 @@ import {
   impliedE1rm,
   isQualifyingSet,
   peakImpliedE1rm,
+  resolveRpeMatrix,
 } from "../engine/matrix";
 import type { TimestampedValue } from "./compute";
 
@@ -242,7 +242,7 @@ function detectPrs(input: SummaryInput): PrResult[] {
     seen.add(we.exerciseId);
     const exercise = exercisesById.get(we.exerciseId);
     if (!exercise) continue;
-    const matrix = exercise.rpeMatrix ?? DEFAULT_RPE_MATRIX;
+    const matrix = resolveRpeMatrix(exercise.id);
     const sessionSets = setsForExercise(workout, we.exerciseId);
 
     // e1RM PR: the session's best honest set beats every prior honest set.

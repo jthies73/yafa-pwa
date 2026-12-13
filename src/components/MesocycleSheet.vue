@@ -1,20 +1,21 @@
 <script setup lang="ts">
 import { ref, watch, computed } from "vue";
-import type { MesocycleWeek, Plan, PeriodizationFocus } from "../db/types";
+import type { FocusProfile, Plan, PeriodizationFocus } from "../db/types";
 import {
+  defaultFocusProfile,
   FOCUS_ORDER,
   FOCUS_META,
   MESOCYCLE_PRESETS,
 } from "../config/periodization";
 import { useSortableList } from "../composables/useSortableList";
-import { mesocyclePosition } from "../engine/service";
-import { weekProgressAt } from "../engine/mesocycle";
+import { periodizationPosition } from "../engine/service";
+import { weekProgressAt } from "../engine/periodization";
 import AppBottomSheet from "./AppBottomSheet.vue";
 import MesocycleChart from "./MesocycleChart.vue";
 
 const props = defineProps<{
   isEditing: boolean;
-  initial?: MesocycleWeek[];
+  initial?: FocusProfile[];
   plan?: Plan | null;
 }>();
 
@@ -23,12 +24,12 @@ const open = defineModel<boolean>("open", { required: true });
 const emit = defineEmits<{
   (
     e: "save",
-    weeks: MesocycleWeek[],
+    weeks: FocusProfile[],
     override?: Plan["mesocycleWeekOverride"],
   ): void;
 }>();
 
-const weeks = ref<MesocycleWeek[]>([]);
+const weeks = ref<FocusProfile[]>([]);
 const weekOverride = ref<{
   weekIndex: number;
   alignToMonday: boolean;
@@ -38,10 +39,10 @@ watch(
   open,
   async (isOpen) => {
     if (!isOpen) return;
-    weeks.value = (props.initial ?? []).map((w) => ({ focus: w.focus }));
+    weeks.value = (props.initial ?? []).map((w) => ({ ...w }));
     // Initialize the week override state from the plan's current position.
     if (props.plan?.mesocycle?.length) {
-      const pos = await mesocyclePosition(props.plan, Date.now());
+      const pos = await periodizationPosition(props.plan, Date.now());
       const currentLap = Math.floor(
         (pos?.weekIndex ?? 0) / props.plan.mesocycle.length,
       );
@@ -89,7 +90,7 @@ const currentWrappedWeekIndex = computed(() => {
 
 const addWeek = () => {
   const last = weeks.value[weeks.value.length - 1];
-  weeks.value.push({ focus: last?.focus ?? "hypertrophy" });
+  weeks.value.push(defaultFocusProfile(last?.focus ?? "hypertrophy"));
 };
 
 const removeWeek = (idx: number) => {
@@ -97,7 +98,7 @@ const removeWeek = (idx: number) => {
 };
 
 const setFocus = (idx: number, focus: PeriodizationFocus) => {
-  weeks.value[idx].focus = focus;
+  weeks.value[idx] = defaultFocusProfile(focus);
 };
 
 const selectWeek = (idx: number) => {
@@ -108,7 +109,7 @@ const selectWeek = (idx: number) => {
 };
 
 const applyPreset = (preset: (typeof MESOCYCLE_PRESETS)[number]) => {
-  weeks.value = preset.weeks.map((w) => ({ focus: w.focus }));
+  weeks.value = preset.weeks.map((w) => ({ ...w }));
 };
 
 const close = () => {
@@ -125,7 +126,7 @@ const save = () => {
     : undefined;
   emit(
     "save",
-    weeks.value.map((w) => ({ focus: w.focus })),
+    weeks.value.map((w) => ({ ...w })),
     override,
   );
 };

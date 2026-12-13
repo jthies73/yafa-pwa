@@ -12,7 +12,7 @@ import {
   type ChartOptions,
 } from "chart.js";
 import { Line } from "vue-chartjs";
-import type { MesocycleWeek, PeriodizationFocus } from "../db/types";
+import type { FocusProfile, PeriodizationFocus } from "../db/types";
 import { FOCUS_META } from "../config/periodization";
 
 // Tree-shaken registration: only what the two trend lines need.
@@ -27,7 +27,7 @@ ChartJS.register(
 
 const props = withDefaults(
   defineProps<{
-    weeks: MesocycleWeek[];
+    weeks: FocusProfile[];
     showLegend?: boolean;
     caption?: string;
     currentWeekIndex?: number;

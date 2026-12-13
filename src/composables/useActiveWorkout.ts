@@ -15,10 +15,11 @@ import type {
   Set as LoggedSet,
 } from "../db/types";
 import {
-  applyWorkoutResults,
+  commitProgressionProposals,
+  evaluateWorkout,
   prescribeWorkout,
-  type CalibrationChange,
 } from "../engine/service";
+import type { ProgressionProposal } from "../engine/evaluation";
 import { buildWorkoutSummary } from "../analytics/service";
 import type { WorkoutSummary } from "../analytics/summary";
 import type { ExercisePrescription } from "../engine/prescription";
@@ -59,10 +60,10 @@ const routine = ref<Routine | null>(null);
 const plannedCounts = ref<Record<string, number>>({});
 const summary = ref<WorkoutSummary | null>(null);
 const showSummary = ref(false);
-// c1RM changes from the just-finished session (seed/increment/hold/regression),
-// shown read-only in the summary. Held alongside `summary` (outliving the
-// session) and cleared by closeSummary, never by reset().
-const calibrations = ref<CalibrationChange[]>([]);
+// c1RM proposals from the just-finished session, held alongside `summary`
+// (outliving the session) and cleared by closeSummary, never by reset().
+const proposals = ref<ProgressionProposal[]>([]);
+const finishedWorkoutId = ref<string | null>(null);
 const exercisesMap = ref<Record<string, Exercise>>({});
 // Engine prescriptions for the running workout, SLOT-ALIGNED with the routine's
 // exercises (and hence with the tracker's initial cards). Duplicate slots of one
@@ -299,28 +300,36 @@ export function useActiveWorkout() {
     }
 
     await db.workouts.add(completed);
-    // Post-session engine pass: seeds or advances each exercise's c1RM
-    // deterministically and returns the changes to surface in the summary.
-    // No-ops for exercises without logged sets; idempotent on re-finish.
-    let changes: CalibrationChange[] = [];
+    // Post-session engine pass (read-only): generates user-confirmable c1RM
+    // proposals without mutating persisted state yet.
+    let nextProposals: ProgressionProposal[] = [];
     try {
-      changes = await applyWorkoutResults(completed);
+      nextProposals = await evaluateWorkout(completed);
     } catch (error) {
-      console.error("YAFA: failed to apply workout results", error);
+      console.error("YAFA: failed to evaluate workout", error);
     }
     reset();
 
     // Surface the summary only when the session actually had logged sets.
     if (nextSummary && completed.exercises.length) {
       summary.value = nextSummary;
-      calibrations.value = changes;
+      proposals.value = nextProposals;
+      finishedWorkoutId.value = completed.id;
       showSummary.value = true;
     }
   };
 
+  const confirmProposals = async (accepted: ProgressionProposal[]) => {
+    if (finishedWorkoutId.value && accepted.length) {
+      await commitProgressionProposals(finishedWorkoutId.value, accepted);
+    }
+    closeSummary();
+  };
+
   const closeSummary = () => {
     summary.value = null;
-    calibrations.value = [];
+    proposals.value = [];
+    finishedWorkoutId.value = null;
     showSummary.value = false;
   };
 
@@ -345,7 +354,8 @@ export function useActiveWorkout() {
     calculatorSets: computed(() => calculatorSets.value),
     calculatorSetCount: computed(() => calculatorSets.value.length),
     summary: computed(() => summary.value),
-    calibrations: computed(() => calibrations.value),
+    proposals: computed(() => proposals.value),
+    confirmProposals,
     showSummary: computed({
       get: () => showSummary.value,
       set: (val) => {

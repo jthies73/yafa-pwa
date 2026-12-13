@@ -1,16 +1,16 @@
 import { db } from "./db";
 import { currentBodyweight } from "./measurements";
 import { bodyweightShiftKg } from "../engine/bodyweight";
-import { initState } from "../engine/state";
+import { applyReset, initState } from "../engine/state";
 import type {
   Exercise,
+  FocusProfile,
+  PeriodizationMode,
   Plan,
-  Routine,
-  MesocycleWeek,
-  Workout,
   ProgressionState,
+  Routine,
+  Workout,
 } from "./types";
-import type { RpeMatrix } from "./types"; // used by ExerciseInput
 
 // ----------------------------------------------
 // Centralised create / update / delete operations.
@@ -24,12 +24,30 @@ function uid(): string {
   return crypto.randomUUID();
 }
 
+function toPlainFocusProfile(p: FocusProfile): FocusProfile {
+  return {
+    focus: p.focus,
+    targetReps: p.targetReps,
+    targetRpe: p.targetRpe,
+    ...(p.setMultiplier !== undefined
+      ? { setMultiplier: p.setMultiplier }
+      : {}),
+  };
+}
+
 // ---- Input shapes (the editable surface of each entity) ----
 
 export interface PlanInput {
   name: string;
   description?: string;
   active?: boolean;
+}
+
+export interface PlanPeriodizationInput {
+  periodizationMode: PeriodizationMode;
+  mesocycle?: FocusProfile[];
+  deloadEveryNWeeks?: number | null;
+  routineFocuses?: Record<string, FocusProfile>;
 }
 
 export interface RoutineInput {
@@ -42,7 +60,6 @@ export interface ExerciseInput {
   primaryMuscleGroups: string[];
   secondaryMuscleGroups?: string[];
   notes?: string;
-  rpeMatrix?: RpeMatrix; // Present ⇒ custom override; absent ⇒ inherits the global matrix.
   bodyweightFactor?: number; // 0..1 fraction of bodyweight the movement lifts; absent ⇒ 0
 }
 
@@ -62,6 +79,8 @@ export async function createPlan(input: PlanInput): Promise<string> {
     routineIds: [],
     active: input.active ?? false,
     created_at: Date.now(),
+    periodizationMode: "none",
+    deloadEveryNWeeks: null,
   };
 
   await db.transaction("rw", db.plans, async () => {
@@ -86,19 +105,48 @@ export async function updatePlan(id: string, input: PlanInput): Promise<void> {
 }
 
 /**
- * Persists a plan's mesocycle (periodization weeks). Kept separate from
- * `updatePlan` so the name/description form contract stays untouched. An empty
- * list clears the field entirely, reverting the plan to "no periodization".
+ * Persists a plan's periodization configuration (None / Block / DUP).
+ * Strips Vue/Dexie proxies to plain objects before persisting.
+ */
+export async function setPlanPeriodization(
+  id: string,
+  input: PlanPeriodizationInput,
+): Promise<void> {
+  const mesocycle =
+    input.periodizationMode === "block" && input.mesocycle?.length
+      ? input.mesocycle.map(toPlainFocusProfile)
+      : undefined;
+
+  let routineFocuses: Record<string, FocusProfile> | undefined;
+  if (input.periodizationMode === "dup" && input.routineFocuses) {
+    routineFocuses = {};
+    for (const [rid, prof] of Object.entries(input.routineFocuses)) {
+      routineFocuses[rid] = toPlainFocusProfile(prof);
+    }
+  }
+
+  await db.plans.update(id, {
+    periodizationMode: input.periodizationMode,
+    mesocycle,
+    deloadEveryNWeeks:
+      input.periodizationMode === "dup"
+        ? (input.deloadEveryNWeeks ?? null)
+        : null,
+    routineFocuses,
+  });
+}
+
+/**
+ * Convenience writer for block mesocycle weeks. An empty list reverts the plan
+ * to periodizationMode: "none".
  */
 export async function setPlanMesocycle(
   id: string,
-  weeks: MesocycleWeek[],
+  weeks: FocusProfile[],
 ): Promise<void> {
-  // Strip Vue/Dexie proxies to plain objects before persisting (same reason as
-  // toPlainConfig for routine exercises).
-  const mesocycle: MesocycleWeek[] = weeks.map((w) => ({ focus: w.focus }));
-  await db.plans.update(id, {
-    mesocycle: mesocycle.length ? mesocycle : undefined,
+  await setPlanPeriodization(id, {
+    periodizationMode: weeks.length ? "block" : "none",
+    mesocycle: weeks,
   });
 }
 
@@ -211,15 +259,21 @@ export async function updateRoutine(
 }
 
 /**
- * Deletes a routine and strips its id from every plan that references it.
+ * Deletes a routine and strips its id (and any DUP routineFocuses entry) from
+ * every plan that references it.
  */
 export async function deleteRoutine(id: string): Promise<void> {
   await db.transaction("rw", [db.routines, db.plans], async () => {
     const plans = await db.plans.toArray();
     for (const p of plans) {
-      if (p.routineIds.includes(id)) {
+      const hasRef = p.routineIds.includes(id);
+      const hasFocus = p.routineFocuses != null && id in p.routineFocuses;
+      if (hasRef || hasFocus) {
+        const nextFocuses = hasFocus ? { ...p.routineFocuses } : undefined;
+        if (nextFocuses) delete nextFocuses[id];
         await db.plans.update(p.id, {
           routineIds: p.routineIds.filter((rid) => rid !== id),
+          ...(hasFocus ? { routineFocuses: nextFocuses } : {}),
         });
       }
     }
@@ -261,8 +315,6 @@ export async function createExercise(input: ExerciseInput): Promise<string> {
       .filter(Boolean),
     secondaryMuscleGroups: secondary.length ? secondary : undefined,
     notes: input.notes?.trim() || undefined,
-    // Absent unless the user opted into a custom matrix; otherwise inherits global.
-    rpeMatrix: input.rpeMatrix,
     bodyweightFactor: input.bodyweightFactor ?? 0,
     created_at: Date.now(),
   };
@@ -281,10 +333,8 @@ export async function updateExercise(
 
   // A bodyweightFactor change re-bases the (total-load) c1RM anchor: shifting
   // it by (new − old) × current bodyweight keeps the estimated total capacity
-  // consistent, so prescribed ADDED weights stay continuous (exact at the 1RM
-  // point; matrix-scaled targets shift by at most Δfactor × bw × (1 − pct),
-  // which the next session's catch-up absorbs). Path-dependent state (streaks,
-  // resets) is untouched. Bodyweight is read before the transaction (tx scope).
+  // consistent, so prescribed ADDED weights stay continuous. Bodyweight is read
+  // before the transaction (tx scope).
   const before = await db.exercises.get(id);
   const oldFactor = before?.bodyweightFactor ?? 0;
   const newFactor = input.bodyweightFactor ?? 0;
@@ -294,8 +344,6 @@ export async function updateExercise(
       : 0;
 
   await db.transaction("rw", [db.exercises, db.progressionStates], async () => {
-    // Passing `undefined` removes the optional key in Dexie — so clearing the
-    // override reverts the exercise to inheriting the global matrix.
     await db.exercises.update(id, {
       name: input.name.trim(),
       primaryMuscleGroups: input.primaryMuscleGroups
@@ -303,7 +351,6 @@ export async function updateExercise(
         .filter(Boolean),
       secondaryMuscleGroups: secondary.length ? secondary : undefined,
       notes: input.notes?.trim() || undefined,
-      rpeMatrix: input.rpeMatrix,
       bodyweightFactor: newFactor,
     });
     if (shift !== 0) {
@@ -321,29 +368,13 @@ export async function updateExercise(
 
 /**
  * Update only the global note, leaving every other exercise field untouched.
- * Used by the routine config sheet and the in-workout notes editor — both of which
- * must not rewrite name/muscles/matrix the way updateExercise does.
+ * Used by the routine config sheet and the in-workout notes editor.
  */
 export async function updateExerciseNotes(
   id: string,
   notes: string | undefined,
 ): Promise<void> {
   await db.exercises.update(id, { notes: notes?.trim() || undefined });
-}
-
-/**
- * Persist an exercise's RPE-curve override, leaving every other field alone.
- * The single writer for this field — both the engine's post-session learning and
- * the manual matrix editor go through here, so the plain-object materialization
- * (stripping Vue/Dexie proxies) can never be applied by only one of them.
- */
-export async function setExerciseRpeMatrix(
-  id: string,
-  matrix: RpeMatrix,
-): Promise<void> {
-  await db.exercises.update(id, {
-    rpeMatrix: JSON.parse(JSON.stringify(matrix)) as RpeMatrix,
-  });
 }
 
 /**
@@ -374,8 +405,6 @@ export async function deleteExercise(id: string): Promise<void> {
           });
         }
       }
-      // The progression state is a pure orphan once the exercise is gone (a
-      // re-created exercise gets a fresh UUID and seeds anew).
       await db.progressionStates.delete(id);
       await db.exercises.delete(id);
     },
@@ -404,23 +433,17 @@ export async function deleteWorkout(id: string): Promise<void> {
 
 // ---- Progression state ----
 //
-// One row per exercise holding the c1RM anchor and progression bookkeeping. The
-// engine service reads/writes these; the helpers here keep the default-row shape
-// in one place so reads never have to special-case a never-trained exercise.
+// One row per exercise holding the single c1RM anchor (and lastWorkoutId
+// idempotency guard). Updated only when the user confirms post-workout
+// proposals or edits c1RM manually.
 
-/**
- * A blank progression row for an exercise that has never been trained. The
- * shape itself is the engine's (`initState`) so the row tests build and the row
- * production persists can never drift apart.
- */
 export function freshProgressionState(exerciseId: string): ProgressionState {
   return initState(exerciseId, Date.now());
 }
 
 /**
  * The stored state for an exercise, or a fresh default if none exists yet. Pure
- * read — it never persists the default (callers persist explicitly when they
- * actually change something).
+ * read — it never persists the default.
  */
 export async function getProgressionState(
   exerciseId: string,
@@ -455,4 +478,27 @@ export async function putProgressionState(
   state: ProgressionState,
 ): Promise<void> {
   await db.progressionStates.put({ ...state, updated_at: Date.now() });
+}
+
+/** Manually set an exercise's c1RM (or clear it to null to return to cold start). */
+export async function setExerciseC1rm(
+  exerciseId: string,
+  c1rm: number | null,
+): Promise<void> {
+  const state = await getProgressionState(exerciseId);
+  await putProgressionState({
+    ...state,
+    c1rm: c1rm != null && Number.isFinite(c1rm) && c1rm > 0 ? c1rm : null,
+  });
+}
+
+/** Drop an exercise's c1RM by 10% (no-op if not calibrated). Returns the new c1RM. */
+export async function resetExerciseC1rm(
+  exerciseId: string,
+): Promise<number | null> {
+  const state = await getProgressionState(exerciseId);
+  if (state.c1rm == null) return null;
+  const next = applyReset(state.c1rm);
+  await putProgressionState({ ...state, c1rm: next });
+  return next;
 }

@@ -1,108 +1,80 @@
-import type {
-  ProgressionModelType,
-  ProgressionParams,
-  LinearProgressionParams,
-  DoubleProgressionParams,
-  TopSetProgressionParams,
-  NoneProgressionParams,
-} from "../db/types";
+import type { RoutineExerciseConfig, SetStructure } from "../db/types";
 
-// Single source of truth for progression-param defaults, and the normalization
-// contract that lets the rest of the pipeline assume a fully-populated config.
-//
-// Why this file exists: targetRpe / rpeCeiling / incrementUnit / the fatigue
-// fields are REQUIRED on the param types, but configs are stored embedded in
-// `routine.exercises[]` with
-// no migration, so a config saved before those fields existed is missing them at
-// runtime. `normalizeProgressionParams` backfills the gaps from the defaults
-// below (saved values always win) and MUST be applied at every read boundary
-// (ExerciseConfigSheet on load, WorkoutPreviewSheet, and the engine's service
-// layer). Centralizing it here keeps the required-field typing honest and the
-// per-model defaults DRY across the config UI, the preview, and the engine.
+// Single source of truth for routine-slot config defaults and normalization.
 
-export const DEFAULT_PROGRESSION_PARAMS: {
-  linear: LinearProgressionParams;
-  double: DoubleProgressionParams;
-  topset_backoff: TopSetProgressionParams;
-  none: NoneProgressionParams;
-} = {
-  linear: {
-    targetSets: 3,
-    targetReps: 5,
-    targetRpe: 8,
-    rpeCeiling: 9,
-    weightIncrement: 2.5,
-    incrementUnit: "kg",
-    fatigueReduction: 10,
-    fatigueReductionUnit: "percent",
-  },
-  double: {
-    targetSets: 3,
-    minReps: 6,
-    maxReps: 10,
-    targetRpe: 8,
-    rpeCeiling: 9,
-    weightIncrement: 2.5,
-    incrementUnit: "kg",
-    fatigueReduction: 10,
-    fatigueReductionUnit: "percent",
-  },
-  topset_backoff: {
-    topSetTargetReps: 3,
-    topSetTargetRpe: 8,
-    rpeCeiling: 9,
-    backOffSets: 3,
-    backOffRpe: 7,
-    percentageDrop: 10,
-    weightIncrement: 2.5,
-    incrementUnit: "kg",
-    fatigueReduction: 10,
-    fatigueReductionUnit: "percent",
-  },
-  none: {
-    targetSets: 3,
-    targetReps: 8,
-    targetRpe: 8,
-    fatigueReduction: 10,
-    fatigueReductionUnit: "percent",
-  },
+export const DEFAULT_SLOT_CONFIG: RoutineExerciseConfig = {
+  setStructure: "straight",
+  targetSets: 3,
+  targetReps: 8,
+  targetRpe: 8,
+  weightIncrement: 2.5,
+  incrementUnit: "kg",
+  drivesProgression: true,
+  periodized: true,
 };
 
-/**
- * Return progression params for `model` with every required field present:
- * defaults fill any gaps, saved values win. Pass `undefined` to get the bare
- * defaults (e.g. for a brand-new exercise). An explicit `undefined` value in
- * `saved` is treated as "absent" so it can never clobber a default.
- */
-export function normalizeProgressionParams(
-  model: ProgressionModelType,
-  saved?: ProgressionParams,
-): ProgressionParams {
-  const merged: Record<string, unknown> = {
-    ...DEFAULT_PROGRESSION_PARAMS[model],
-  };
-  if (saved) {
-    for (const [key, value] of Object.entries(saved)) {
-      if (value !== undefined) merged[key] = value;
-    }
-  }
-  return merged as unknown as ProgressionParams;
+export const DEFAULT_TOPSET_EXTRAS = {
+  backOffSets: 3,
+  percentageDrop: 10,
+} as const;
+
+/** Build a fresh default config for the chosen set structure. */
+export function defaultSlotConfig(
+  setStructure: SetStructure = "straight",
+  overrides?: Partial<RoutineExerciseConfig>,
+): RoutineExerciseConfig {
+  const base: RoutineExerciseConfig =
+    setStructure === "topset_backoff"
+      ? {
+          ...DEFAULT_SLOT_CONFIG,
+          setStructure: "topset_backoff",
+          targetReps: 5,
+          backOffSets: DEFAULT_TOPSET_EXTRAS.backOffSets,
+          backOffReps: 5,
+          percentageDrop: DEFAULT_TOPSET_EXTRAS.percentageDrop,
+        }
+      : { ...DEFAULT_SLOT_CONFIG, setStructure: "straight" };
+
+  return { ...base, ...overrides, setStructure };
 }
 
 /**
- * The raw RPE ceiling for a model — "none" never prescribes above its own
- * target, so it caps there.
- *
- * Keyed on `model` rather than sniffing for an `"rpeCeiling" in params` key,
- * because normalizeProgressionParams merges by key UNION: a config switched to
- * "none" can still carry a stale rpeCeiling, and the model is the only
- * trustworthy discriminator.
+ * Fill any missing fields on a stored RoutineExerciseConfig from defaults
+ * (saved values always win). Explicit `undefined` keys are ignored.
  */
-export function rpeCeilingOf(
-  model: ProgressionModelType,
-  params: ProgressionParams,
-): number {
-  return model === "none"
-    ? (params as NoneProgressionParams).targetRpe
-    : (params as LinearProgressionParams).rpeCeiling;
+export function normalizeSlotConfig(
+  saved?: Partial<RoutineExerciseConfig>,
+): RoutineExerciseConfig {
+  const structure: SetStructure =
+    saved?.setStructure === "topset_backoff" ? "topset_backoff" : "straight";
+
+  const targetSets = saved?.targetSets ?? DEFAULT_SLOT_CONFIG.targetSets;
+  const targetReps = saved?.targetReps ?? DEFAULT_SLOT_CONFIG.targetReps;
+  const targetRpe = saved?.targetRpe ?? DEFAULT_SLOT_CONFIG.targetRpe;
+  const weightIncrement =
+    saved?.weightIncrement ?? DEFAULT_SLOT_CONFIG.weightIncrement;
+  const incrementUnit = saved?.incrementUnit === "percent" ? "percent" : "kg";
+  const drivesProgression =
+    saved?.drivesProgression ?? DEFAULT_SLOT_CONFIG.drivesProgression;
+  const periodized = saved?.periodized ?? DEFAULT_SLOT_CONFIG.periodized;
+
+  const base: RoutineExerciseConfig = {
+    setStructure: structure,
+    targetSets,
+    targetReps,
+    targetRpe,
+    weightIncrement,
+    incrementUnit,
+    drivesProgression,
+    periodized,
+  };
+
+  if (structure === "topset_backoff") {
+    base.backOffSets = saved?.backOffSets ?? DEFAULT_TOPSET_EXTRAS.backOffSets;
+    base.backOffReps = saved?.backOffReps ?? targetReps;
+    base.percentageDrop =
+      saved?.percentageDrop ?? DEFAULT_TOPSET_EXTRAS.percentageDrop;
+  }
+
+  return base;
 }

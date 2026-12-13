@@ -1,20 +1,10 @@
-import type {
-  PeriodizationFocus,
-  MesocycleWeek,
-  ProgressionModelType,
-} from "../db/types";
+import type { FocusProfile, PeriodizationFocus } from "../db/types";
 
 /**
- * Single source of truth for periodization focuses.
+ * Single source of truth for periodization focuses and their default Focus Profiles.
  *
- * `intensity` and `volume` (0..1) are *approximate* values used only to draw the
- * mesocycle chart — they sketch the canonical curve (volume tapers while
- * intensity climbs to a peak, then a deload drops both). The per-week multipliers
- * the workout engine applies will be reintroduced when the engine is rewritten.
- *
- * `colorVar` references a CSS token from `style.css` `@theme`. SVG fills are
- * data-driven (one fill per focus), which Tailwind utility classes can't express
- * from runtime data, so the chart applies these via inline `var(--color-focus-*)`.
+ * `intensity` and `volume` (0..1) are approximate values used to draw the
+ * mesocycle chart. `colorVar` references a CSS token from `style.css` `@theme`.
  */
 export interface FocusMeta {
   label: string;
@@ -55,24 +45,39 @@ export const FOCUS_META: Record<PeriodizationFocus, FocusMeta> = {
   },
 };
 
-/**
- * Param keys that periodization can modify — and therefore that the user may
- * lock in the ExerciseConfigSheet — per progression model. Keys not listed here
- * are never affected by periodization (e.g. double progression's rep range is
- * engine-driven state, so the mesocycle must not fight the model's own rep
- * advancement). Shared between the config sheet UI and the workout engine so
- * the two cannot disagree about what a lock protects.
- */
-// rpeCeiling is intentionally absent everywhere: it is a fixed safety guardrail
-// (caps the prescribed load), not a periodized target, so the mesocycle never
-// touches it and there is nothing for the user to lock. The increment value/unit
-// are likewise omitted — they tune progression, not the per-workout targets.
-export const LOCKABLE_FIELDS: Record<ProgressionModelType, string[]> = {
-  linear: ["targetReps", "targetRpe"],
-  double: ["targetRpe"],
-  topset_backoff: ["topSetTargetReps", "topSetTargetRpe"],
-  none: ["targetReps", "targetRpe"],
-};
+/** Default Focus Profile presets — pre-filled when picking a focus, editable per week or routine. */
+export const DEFAULT_FOCUS_PROFILES: Record<PeriodizationFocus, FocusProfile> =
+  {
+    hypertrophy: {
+      focus: "hypertrophy",
+      targetReps: 10,
+      targetRpe: 8.0,
+      setMultiplier: 1.0,
+    },
+    strength: {
+      focus: "strength",
+      targetReps: 5,
+      targetRpe: 8.5,
+      setMultiplier: 1.0,
+    },
+    peaking: {
+      focus: "peaking",
+      targetReps: 2,
+      targetRpe: 9.0,
+      setMultiplier: 1.0,
+    },
+    deload: {
+      focus: "deload",
+      targetReps: null,
+      targetRpe: 6.5,
+      setMultiplier: 0.5,
+    },
+  };
+
+/** Fresh copy of the default Focus Profile for a given focus. */
+export function defaultFocusProfile(focus: PeriodizationFocus): FocusProfile {
+  return { ...DEFAULT_FOCUS_PROFILES[focus] };
+}
 
 /** Display/selection order for the focuses. */
 export const FOCUS_ORDER: PeriodizationFocus[] = [
@@ -82,11 +87,11 @@ export const FOCUS_ORDER: PeriodizationFocus[] = [
   "deload",
 ];
 
-const weeksOf = (focuses: PeriodizationFocus[]): MesocycleWeek[] =>
-  focuses.map((focus) => ({ focus }));
+const weeksOf = (focuses: PeriodizationFocus[]): FocusProfile[] =>
+  focuses.map((focus) => defaultFocusProfile(focus));
 
 /** One-click starting points surfaced as preset buttons in the editor. */
-export const MESOCYCLE_PRESETS: { name: string; weeks: MesocycleWeek[] }[] = [
+export const MESOCYCLE_PRESETS: { name: string; weeks: FocusProfile[] }[] = [
   {
     name: "Classic 6-week peak",
     weeks: weeksOf([

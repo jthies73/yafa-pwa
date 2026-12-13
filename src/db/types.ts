@@ -2,81 +2,16 @@
 // Planning
 // ----------------------------------------------
 
-// Exercise configuration is the HEAD of the yafa planning pipeline:
-//   config → mesocycle → prescription → execution → finish → c1RM update → next prescription
-// Everything the (future) engine prescribes for an exercise derives from these
-// params, so they are the contract the rest of the pipeline reads against.
+// Exercise configuration is the head of the yafa planning pipeline:
+//   config → periodization (Focus Profile) → prescription → execution → evaluation → user-confirmed c1RM update
 //
-// Two RPE knobs work together (decision: "Target judges, Ceiling caps load"):
-//   • targetRpe  — the RPE the prescribed load AIMS for, and the threshold the
-//                  progression rules judge success/regression against.
-//   • rpeCeiling — a prescription guardrail ONLY: never prescribe a load whose
-//                  expected RPE would exceed it. It never enters the success/
-//                  regression decision.
-// Both are REQUIRED here so the engine never has to special-case a missing RPE;
-// older stored configs predating these fields are backfilled at read time by
-// normalizeProgressionParams (src/config/progression.ts) — there is no migration.
+// Each routine slot embeds a flat RoutineExerciseConfig with a single targetRpe
+// (prescribes load AND judges outcome), a setStructure ("straight" | "topset_backoff"),
+// a drivesProgression toggle, and a periodized opt-in toggle.
 
-// The weight increment can be expressed two ways; `incrementUnit` discriminates
-// how `weightIncrement` is interpreted when the engine raises the c1RM on a win.
-// `fatigueReduction` reuses the same dual interpretation (via `fatigueReductionUnit`):
-// it is the MAX transient c1RM reduction applied when this exercise's muscles were
-// already engaged earlier in the same session, scaled by muscle overlap
-// (src/engine/fatigue.ts). It shapes prescriptions only — never the stored c1RM.
 export type WeightIncrementUnit = "kg" | "percent";
 
-export interface LinearProgressionParams {
-  targetSets: number;
-  targetReps: number;
-  targetRpe: number; // aims the load + judges the outcome (default 8)
-  rpeCeiling: number; // only caps the prescribed load (default 9)
-  weightIncrement: number; // kg, or a raw percent of c1RM when incrementUnit === "percent"
-  incrementUnit: WeightIncrementUnit;
-  fatigueReduction: number; // max c1RM reduction from same-session fatigue; 0 disables (default 10%)
-  fatigueReductionUnit: WeightIncrementUnit; // how fatigueReduction is interpreted
-}
-
-export interface DoubleProgressionParams {
-  targetSets: number;
-  minReps: number;
-  maxReps: number;
-  targetRpe: number; // default 8
-  rpeCeiling: number; // default 9
-  weightIncrement: number;
-  incrementUnit: WeightIncrementUnit;
-  fatigueReduction: number; // 0 disables (default 10%)
-  fatigueReductionUnit: WeightIncrementUnit;
-}
-
-export interface TopSetProgressionParams {
-  topSetTargetReps: number;
-  topSetTargetRpe: number; // "Target RPE" for the top set (name kept for back-compat)
-  rpeCeiling: number; // default 9
-  backOffSets: number;
-  backOffRpe: number; // target effort for back-offs; drives the derived rep count
-  percentageDrop: number;
-  weightIncrement: number;
-  incrementUnit: WeightIncrementUnit;
-  fatigueReduction: number; // 0 disables (default 10%)
-  fatigueReductionUnit: WeightIncrementUnit;
-}
-
-export interface NoneProgressionParams {
-  targetSets: number;
-  targetReps: number;
-  targetRpe: number; // default 8; no ceiling — "none" never prescribes above target
-  fatigueReduction: number; // 0 disables (default 10%)
-  fatigueReductionUnit: WeightIncrementUnit;
-}
-
-export type ProgressionParams =
-  | LinearProgressionParams
-  | DoubleProgressionParams
-  | TopSetProgressionParams
-  | NoneProgressionParams;
-
-export type ProgressionModelType =
-  "linear" | "double" | "topset_backoff" | "none";
+export type SetStructure = "straight" | "topset_backoff";
 
 // Record<reps, Record<rpe, percentage_of_1rm>> — percentages stored as decimals (0..1).
 export type RpeMatrix = Record<number, Record<number, number>>;
@@ -87,7 +22,6 @@ export interface Exercise {
   primaryMuscleGroups: string[];
   secondaryMuscleGroups?: string[];
   notes?: string;
-  rpeMatrix?: RpeMatrix; // Present ⇒ custom override; absent ⇒ inherits the global matrix.
   // Fraction of bodyweight this movement lifts (0..1; absent ⇒ 0). The engine's
   // c1RM/e1RM space is TOTAL load = added + bodyweightFactor × bodyweight; sets
   // keep storing the ADDED weight and are lifted at the engine boundary
@@ -97,17 +31,17 @@ export interface Exercise {
 }
 
 export interface RoutineExerciseConfig {
-  progressionModel: ProgressionModelType;
-  progressionParams: ProgressionParams;
-  targetSets?: number;
-  targetReps?: number;
-  minReps?: number;
-  maxReps?: number;
-  targetRpe?: number;
-  weightIncrement?: number;
-  // Progression-param keys (e.g. "targetSets", "topSetTargetRpe") that periodization
-  // must leave untouched when computing a workout. Absent/empty ⇒ nothing locked.
-  lockedFields?: string[];
+  setStructure: SetStructure;
+  targetSets: number; // working sets (for "straight")
+  targetReps: number; // reps per set ("straight") or top-set reps ("topset_backoff")
+  targetRpe: number; // target RPE for prescription and evaluation (single knob)
+  backOffSets?: number; // topset_backoff only (default 3)
+  backOffReps?: number; // topset_backoff only (defaults to targetReps when absent)
+  percentageDrop?: number; // topset_backoff only (% drop from actual top-set total load; default 10)
+  weightIncrement: number; // c1RM bump proposed on a successful session
+  incrementUnit: WeightIncrementUnit;
+  drivesProgression: boolean; // whether this slot proposes c1RM updates on finish
+  periodized: boolean; // whether active plan periodization overrides reps/RPE
 }
 
 export interface RoutineExercise {
@@ -123,14 +57,16 @@ export interface Routine {
   created_at: number;
 }
 
+export type PeriodizationMode = "none" | "block" | "dup";
+
 export type PeriodizationFocus =
   "hypertrophy" | "strength" | "peaking" | "deload";
 
-// An object (not a bare PeriodizationFocus string) so future iterations can
-// attach per-week tuning (intensity/volume overrides, planned RPE caps, notes)
-// without a breaking shape change or a data migration.
-export interface MesocycleWeek {
+export interface FocusProfile {
   focus: PeriodizationFocus;
+  targetReps: number | null; // null for deload (preserves base/routine reps)
+  targetRpe: number; // target RPE for the focus (or deload RPE target)
+  setMultiplier?: number; // optional volume scaling (e.g. 0.5 on deload, 1.0 otherwise)
 }
 
 export interface Plan {
@@ -140,12 +76,15 @@ export interface Plan {
   routineIds: string[];
   active: boolean;
   created_at: number;
-  mesocycle?: MesocycleWeek[]; // absent ⇒ no periodization configured
+  periodizationMode: PeriodizationMode;
+  mesocycle?: FocusProfile[]; // block mode: ordered week profiles
   mesocycleWeekOverride?: {
     weekIndex: number; // absolute (unwrapped) week index the user selected, 0-based
     setAt: number; // epoch ms when the override was saved
     alignToMonday: boolean; // true: future week boundaries fall on Monday 00:00 local; false: exactly WEEK_MS after setAt
   };
+  deloadEveryNWeeks?: number | null; // dup mode: e.g. 4 = 3 working + 1 deload; null = off
+  routineFocuses?: Record<string, FocusProfile>; // dup mode: per-routine FocusProfile keyed by routineId
 }
 
 // ----------------------------------------------
@@ -181,20 +120,14 @@ export interface Workout {
 }
 
 // Per-exercise progression state — one row per exercise, keyed by exerciseId.
-// c1RM ("calculative 1RM") is the working anchor every prescribed weight derives
-// from (load = matrixPct(reps, targetRpe) × c1rm) and the ONLY value progression
-// advances. It lives in TOTAL-load space (added + bodyweightFactor × bodyweight);
-// for bodyweightFactor 0 that equals the added weight. The analytics e1RM
-// (impliedE1rm) is a separate, display-only number and is never stored here.
-// State is persisted (not folded from history each time) because percentage
-// increments and resets make the c1RM path-dependent.
+// c1RM ("calculative 1RM") is the single working anchor every prescribed weight
+// derives from (load = matrixPct(reps, targetRpe) × c1rm). It lives in TOTAL-load
+// space (added + bodyweightFactor × bodyweight). Updates happen only when the
+// user confirms post-workout proposals or edits c1RM manually.
 export interface ProgressionState {
   exerciseId: string;
-  c1rm: number | null; // null until seeded from the first qualifying session
-  regressionStreak: number; // consecutive regressed sessions; 3 arms a reset
-  resetPending: boolean; // set at the 3rd regression; consumed (−10% c1RM) at next prescribe
-  doubleRepCursor?: number; // double model only: the rep target advancing minReps → maxReps
-  lastWorkoutId: string | null; // idempotency guard for applyWorkoutResults
+  c1rm: number | null; // null until seeded from the first qualifying session or set manually
+  lastWorkoutId: string | null; // idempotency guard for commitProgressionProposals
   updated_at: number;
 }
 

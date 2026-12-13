@@ -1,4 +1,10 @@
 import Dexie, { type Table } from "dexie";
+import {
+  migrateExerciseRecord,
+  migratePlanRecord,
+  migrateProgressionStateRecord,
+  migrateRoutineRecord,
+} from "./migrations";
 import type {
   Exercise,
   Routine,
@@ -162,6 +168,39 @@ export class YafaDatabase extends Dexie {
     // periodic cycle. The mesocycleWeekOverride field is optional on all plans,
     // so existing plans are unaffected (absent = no override, use created_at math).
     this.version(12);
+
+    // v13: workout engine rework (spec Section 4). Strips per-exercise RPE matrix
+    // overrides, legacy progression state fields (streaks/resets/double cursor),
+    // flattens RoutineExerciseConfig (setStructure + drivesProgression + periodized,
+    // dropping rpeCeiling/fatigue/backOffRpe/lockedFields/mirror fields), and upgrades
+    // plans to periodizationMode ("none" | "block" | "dup") with full FocusProfiles.
+    // Bumped to v13 because v12 was already shipped on main for mesocycleWeekOverride.
+    this.version(13).upgrade(async (tx) => {
+      await tx
+        .table("exercises")
+        .toCollection()
+        .modify((e) => {
+          migrateExerciseRecord(e);
+        });
+      await tx
+        .table("progressionStates")
+        .toCollection()
+        .modify((s) => {
+          migrateProgressionStateRecord(s);
+        });
+      await tx
+        .table("routines")
+        .toCollection()
+        .modify((r) => {
+          migrateRoutineRecord(r);
+        });
+      await tx
+        .table("plans")
+        .toCollection()
+        .modify((p) => {
+          migratePlanRecord(p);
+        });
+    });
   }
 }
 

@@ -146,9 +146,8 @@ export async function buildChartSeries(
 
 /**
  * Assembles the post-workout summary for a just-finished session. MUST be
- * called BEFORE the workout is persisted and BEFORE applyWorkoutResults runs,
- * so that `history` excludes the current session and PR comparisons use the
- * pre-learning matrices consistently for both current and historical sets.
+ * called BEFORE the workout is persisted so that `history` excludes the
+ * current session for PR comparisons.
  */
 export async function buildWorkoutSummary(
   workout: Workout,

@@ -21,9 +21,9 @@ It does double duty: it sets the prescribed weight (via the RPE matrix) AND it's
   },
   adherenceScore: {
     title: "Adherence Score",
-    body: `How closely the session followed its prescription, from 0 to 100. It's a feedback signal only — it never changes your training max (c1RM).
+    body: `The percentage of prescribed working sets you completed in this session (0–100%). It's a feedback signal only — it never changes your training max (c1RM).
 
-Points come off for training harder than the target RPE, for missing reps, for weight off the prescription by more than 2.5 kg, for skipping prescribed sets, and for piling on off-script "junk" volume. Training easier than the target RPE or staying within the 2.5 kg band costs nothing. Tap "Why not 100%?" to see the exact breakdown.`,
+Skipping prescribed sets lowers the score proportionally. Extra or unplanned sets neither penalize the score nor push it above 100%, and weight, rep, or RPE differences do not affect it.`,
   },
   rpeMatrix: {
     title: "RPE Matrix",

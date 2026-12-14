@@ -2,7 +2,7 @@ import { describe, it, expect } from "vitest";
 import type { Exercise, Set as LoggedSet, Workout } from "../../db/types";
 import { computeWorkoutSummary, type SummaryInput } from "../summary";
 
-// A "perfect" set by default — hits its target reps, weight and RPE (0 penalty).
+// A default completed set matching its prescribed targets.
 let nextId = 0;
 const set = (overrides: Partial<LoggedSet> = {}): LoggedSet => ({
   id: `set-${++nextId}`,
@@ -38,131 +38,105 @@ const input = (
 });
 
 describe("computeWorkoutSummary — adherence", () => {
-  it("a perfectly-executed workout scores 100 with no deductions", () => {
+  it("completing all prescribed sets scores 100", () => {
     const a = computeWorkoutSummary(
       input([{ exerciseId: "ex1", sets: [set(), set(), set()] }], { ex1: 3 }),
     ).adherence;
-    expect(a.score).toBe(100);
-    expect(a.missingSets).toBe(0);
-    expect(a.deductions).toEqual({
-      rpe: { value: 0, exercises: [] },
-      reps: { value: 0, exercises: [] },
-      load: { value: 0, exercises: [] },
-      missing: { value: 0, exercises: [] },
-      trash: { value: 0, exercises: [] },
+    expect(a).toEqual({
+      score: 100,
+      completedPrescribedSets: 3,
+      totalPrescribedSets: 3,
     });
   });
 
-  it("missing prescribed sets cut the score proportionally", () => {
-    // 2 of 4 prescribed sets done, both perfect → −50 → 50.
-    const a = computeWorkoutSummary(
+  it("missing prescribed sets lower the score proportionally and round to nearest integer", () => {
+    const half = computeWorkoutSummary(
       input([{ exerciseId: "ex1", sets: [set(), set()] }], { ex1: 4 }),
     ).adherence;
-    expect(a.missingSets).toBe(2);
-    expect(a.deductions.missing.value).toBe(50);
-    expect(a.score).toBe(50);
+    expect(half).toEqual({
+      score: 50,
+      completedPrescribedSets: 2,
+      totalPrescribedSets: 4,
+    });
+
+    const twoThirds = computeWorkoutSummary(
+      input([{ exerciseId: "ex1", sets: [set(), set()] }], { ex1: 3 }),
+    ).adherence;
+    expect(twoThirds).toEqual({
+      score: 67,
+      completedPrescribedSets: 2,
+      totalPrescribedSets: 3,
+    });
   });
 
-  it("an entirely skipped exercise counts its planned sets as missing", () => {
-    // ex1 done perfectly (planned 3); ex2 (planned 2) never logged → 2 missing of 5 total → −40.
+  it("an entirely skipped exercise counts its planned sets in the denominator", () => {
     const a = computeWorkoutSummary(
       input([{ exerciseId: "ex1", sets: [set(), set(), set()] }], {
         ex1: 3,
         ex2: 2,
       }),
     ).adherence;
-    expect(a.missingSets).toBe(2);
-    expect(a.score).toBe(60);
+    expect(a).toEqual({
+      score: 60,
+      completedPrescribedSets: 3,
+      totalPrescribedSets: 5,
+    });
   });
 
-  it("deductions decompose the score exactly", () => {
-    // 2 of 3 done: one perfect, one RPE 9 (overshoot 1 → 12, meaned over 2 = 6);
-    // 1 missing of 3 total → 33. total 39 → score 61.
-    const a = computeWorkoutSummary(
-      input([{ exerciseId: "ex1", sets: [set(), set({ actualRpe: 9 })] }], {
-        ex1: 3,
-      }),
+  it("extra sets neither penalize nor push the score above 100%, and do not mask skipped exercises", () => {
+    const extraOnSame = computeWorkoutSummary(
+      input(
+        [{ exerciseId: "ex1", sets: [set(), set(), set(), set(), set()] }],
+        { ex1: 3 },
+      ),
     ).adherence;
-    const d = a.deductions;
-    expect(d.rpe.value).toBe(6);
-    expect(d.missing.value).toBe(33);
-    expect(
-      d.rpe.value +
-        d.reps.value +
-        d.load.value +
-        d.missing.value +
-        d.trash.value,
-    ).toBe(100 - a.score);
-    expect(a.score).toBe(61);
+    expect(extraOnSame).toEqual({
+      score: 100,
+      completedPrescribedSets: 3,
+      totalPrescribedSets: 3,
+    });
+
+    // 2 extra sets on ex1 must not compensate for skipping ex2's 2 planned sets.
+    const extraPlusSkipped = computeWorkoutSummary(
+      input(
+        [
+          { exerciseId: "ex1", sets: [set(), set(), set(), set(), set()] },
+          { exerciseId: "ex3", sets: [set(), set()] }, // unplanned extra exercise
+        ],
+        { ex1: 3, ex2: 2 },
+      ),
+    ).adherence;
+    expect(extraPlusSkipped).toEqual({
+      score: 60,
+      completedPrescribedSets: 3,
+      totalPrescribedSets: 5,
+    });
   });
 
-  it("weight within the ±2.5 kg tolerance band costs nothing", () => {
-    // Mirrors the engine: within the band the set is "at prescribed".
+  it("weight, rep, and RPE deviations do not affect adherence", () => {
     const a = computeWorkoutSummary(
       input(
         [
           {
             exerciseId: "ex1",
             sets: [
-              set({ actualWeight: 102.5 }),
-              set({ actualWeight: 97.5 }),
-              set(),
+              set({ actualWeight: 50, actualReps: 2, actualRpe: 10 }),
+              set({ actualWeight: 130, actualReps: 12, actualRpe: undefined }),
+              set({ actualWeight: 80, actualReps: 1, actualRpe: 6 }),
             ],
           },
         ],
         { ex1: 3 },
       ),
     ).adherence;
-    expect(a.deductions.load.value).toBe(0);
-    expect(a.score).toBe(100);
+    expect(a?.score).toBe(100);
   });
 
-  it("weight beyond the band is penalized on the full deviation", () => {
-    // One set 10% off (110 vs 100) → 10 × 0.5 = 5, meaned over 3 sets ≈ 2.
+  it("returns null adherence when a workout has 0 prescribed sets (ad-hoc)", () => {
     const a = computeWorkoutSummary(
-      input(
-        [
-          {
-            exerciseId: "ex1",
-            sets: [set({ actualWeight: 110 }), set(), set()],
-          },
-        ],
-        { ex1: 3 },
-      ),
+      input([{ exerciseId: "ex1", sets: [set(), set()] }], {}),
     ).adherence;
-    expect(a.deductions.load.value).toBe(2);
-    expect(a.score).toBe(98);
-  });
-
-  it("undershooting the target RPE costs nothing", () => {
-    const a = computeWorkoutSummary(
-      input(
-        [
-          {
-            exerciseId: "ex1",
-            sets: [set({ actualRpe: 6 }), set({ actualRpe: 7 }), set()],
-          },
-        ],
-        { ex1: 3 },
-      ),
-    ).adherence;
-    expect(a.deductions.rpe.value).toBe(0);
-    expect(a.score).toBe(100);
-  });
-
-  it("off-script extra sets add a capped trash penalty", () => {
-    // 3 planned, 5 perfect logged → 2 extra → −10 trash.
-    const a = computeWorkoutSummary(
-      input(
-        [{ exerciseId: "ex1", sets: [set(), set(), set(), set(), set()] }],
-        {
-          ex1: 3,
-        },
-      ),
-    ).adherence;
-    expect(a.extraSets).toBe(2);
-    expect(a.deductions.trash.value).toBe(10);
-    expect(a.score).toBe(90);
+    expect(a).toBeNull();
   });
 });
 

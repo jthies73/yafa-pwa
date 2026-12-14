@@ -14,6 +14,8 @@ import {
   updateExercise,
   deleteExercise,
   countExerciseUsage,
+  setExerciseC1rm,
+  resetExerciseC1rm,
   type ExerciseInput,
 } from "../db/repository";
 import {
@@ -27,13 +29,13 @@ import {
   liftSets,
   pickBodyweightAt,
 } from "../engine/bodyweight";
-import { peakImpliedE1rm } from "../engine/matrix";
+import { peakImpliedE1rm, resolveRpeMatrix } from "../engine/matrix";
 import { BODYWEIGHT_TYPE_ID } from "../db/measurements";
-import { DEFAULT_RPE_MATRIX } from "../db/rpeMatrix";
 import { TIMEFRAME_OPTIONS } from "../analytics/presentation";
 import type { Timeframe } from "../analytics/service";
 import { useWeightUnit } from "../composables/useWeightUnit";
 import AnalyticsChartCard from "./AnalyticsChartCard.vue";
+import ExerciseC1rmCard from "./ExerciseC1rmCard.vue";
 import ExerciseFormSheet from "./ExerciseFormSheet.vue";
 import WorkoutDetailSheet from "./WorkoutDetailSheet.vue";
 import ConfirmDialog from "./ConfirmDialog.vue";
@@ -44,6 +46,7 @@ const { format: formatWeight } = useWeightUnit();
 
 // --- Live data ---
 const exercise = ref<Exercise | null>(null);
+const c1rm = ref<number | null>(null);
 const exerciseWorkouts = ref<Workout[]>([]); // sessions containing this exercise, newest first
 const exercisesById = ref<Map<string, Exercise>>(new Map());
 const routinesById = ref<Map<string, Routine>>(new Map());
@@ -54,21 +57,38 @@ let subscription: { unsubscribe(): void } | undefined;
 
 onMounted(() => {
   subscription = liveQuery(async () => {
-    const [ex, workouts, exercises, routines, bwEntries] = await Promise.all([
-      db.exercises.get(props.id),
-      getWorkouts(),
-      db.exercises.toArray(),
-      db.routines.toArray(),
-      db.measurementEntries
-        .where("measurementTypeId")
-        .equals(BODYWEIGHT_TYPE_ID)
-        .toArray(),
-    ]);
-    return { ex: ex ?? null, workouts, exercises, routines, bwEntries };
+    const [ex, progState, workouts, exercises, routines, bwEntries] =
+      await Promise.all([
+        db.exercises.get(props.id),
+        db.progressionStates.get(props.id),
+        getWorkouts(),
+        db.exercises.toArray(),
+        db.routines.toArray(),
+        db.measurementEntries
+          .where("measurementTypeId")
+          .equals(BODYWEIGHT_TYPE_ID)
+          .toArray(),
+      ]);
+    return {
+      ex: ex ?? null,
+      c1rm: progState?.c1rm ?? null,
+      workouts,
+      exercises,
+      routines,
+      bwEntries,
+    };
   }).subscribe({
-    next: ({ ex, workouts, exercises, routines, bwEntries }) => {
+    next: ({
+      ex,
+      c1rm: nextC1rm,
+      workouts,
+      exercises,
+      routines,
+      bwEntries,
+    }) => {
       loading.value = false;
       exercise.value = ex;
+      c1rm.value = nextC1rm;
       exercisesById.value = new Map(exercises.map((e) => [e.id, e]));
       routinesById.value = new Map(routines.map((r) => [r.id, r]));
       bodyweightEntries.value = bwEntries;
@@ -105,6 +125,19 @@ onMounted(() => {
 onUnmounted(() => subscription?.unsubscribe());
 
 const goBack = () => router.back();
+
+// --- Manual c1RM controls ---
+const latestBodyweightKg = computed(
+  () => pickBodyweightAt(bodyweightEntries.value, Date.now()) ?? null,
+);
+
+const handleSetC1rm = async (next: number | null) => {
+  await setExerciseC1rm(props.id, next);
+};
+
+const handleResetC1rm = async () => {
+  await resetExerciseC1rm(props.id);
+};
 
 // --- Progress chart (in-memory, exercise-scoped e1RM line) ---
 const TIMEFRAME_KEY = "yafa:exerciseChartTimeframe";
@@ -154,7 +187,7 @@ interface HistoryRow {
 }
 
 const rows = computed<HistoryRow[]>(() => {
-  const matrix = exercise.value?.rpeMatrix ?? DEFAULT_RPE_MATRIX;
+  const matrix = resolveRpeMatrix(props.id);
   return exerciseWorkouts.value.map((w) => {
     const sets = w.exercises
       .filter((e) => e.exerciseId === props.id)
@@ -201,7 +234,6 @@ const formInitial = computed<ExerciseInput | undefined>(() => {
     primaryMuscleGroups: e.primaryMuscleGroups,
     secondaryMuscleGroups: e.secondaryMuscleGroups,
     notes: e.notes,
-    rpeMatrix: e.rpeMatrix,
     bodyweightFactor: e.bodyweightFactor,
   };
 });
@@ -355,6 +387,16 @@ const routineNameOf = (w: Workout): string =>
 
     <!-- Detail -->
     <div v-else-if="exercise" class="flex flex-col gap-6">
+      <!-- Training Max (c1RM) -->
+      <ExerciseC1rmCard
+        :exercise-name="exercise.name"
+        :c1rm="c1rm"
+        :bodyweight-factor="exercise.bodyweightFactor"
+        :current-bodyweight-kg="latestBodyweightKg"
+        @set="handleSetC1rm"
+        @reset="handleResetC1rm"
+      />
+
       <!-- Progress chart -->
       <div class="border-t border-border-light dark:border-border-dark pt-6">
         <div class="mb-4 flex items-center justify-between gap-3">

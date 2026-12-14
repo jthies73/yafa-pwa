@@ -1,121 +1,90 @@
 import { db } from "../db/db";
 import type {
   Exercise,
+  FocusProfile,
   PeriodizationFocus,
+  PeriodizationMode,
   Plan,
-  ProgressionState,
   Routine,
   RoutineExerciseConfig,
-  Set as LoggedSet,
+  WorkingFocus,
   Workout,
 } from "../db/types";
-import { DEFAULT_RPE_MATRIX } from "../db/rpeMatrix";
 import {
   getExercisesByIds,
   getPlans,
   getProgressionState,
   getProgressionStates,
   getRoutine,
+  getRoutineWorkoutStartTimes,
   getWorkoutsBetween,
   putProgressionState,
-  setExerciseRpeMatrix,
 } from "../db/repository";
 import { bodyweightAt, currentBodyweight } from "../db/measurements";
-import { bodyweightOffsetKg, liftSets } from "./bodyweight";
+import { bodyweightOffsetKg } from "./bodyweight";
 import { WEEK_MS } from "./constants";
+import { evaluateWorkoutPure, type ProgressionProposal } from "./evaluation";
+import { resolveRpeMatrix } from "./matrix";
 import {
-  effectiveConfig,
-  modifiersAt,
+  applyFocusProfile,
+  resolveFocusProfile,
   weekBoundary,
   weekProgressFrom,
-  type EffectiveConfig,
-  type MesoModifiers,
-} from "./mesocycle";
+  type EffectiveSlotConfig,
+} from "./periodization";
 import { prescribeExercise, type ExercisePrescription } from "./prescription";
-import {
-  computeFatigueAdjustment,
-  muscleProfileOf,
-  priorsBySlot,
-  type MuscleProfile,
-} from "./fatigue";
-import { demonstratedSets, foldSession, learnedRpeMatrix } from "./fold";
-import { consumeReset } from "./state";
-import { seedE1rm } from "./matrix";
+import { applyProposalToState } from "./state";
 
 // ----------------------------------------------
-// Engine service — the ONLY impure (Dexie) layer. It orchestrates the pure
-// modules along the planning pipeline:
+// Engine service — the sole Dexie orchestration layer for the workout engine.
 //
-//   config + mesocycle + state ─► prescription ─► (execution) ─► evaluation ─► state
+// Four entrypoints:
+//   • previewWorkout             — read-only upcoming session preview.
+//   • prescribeWorkout           — read-only slot-aligned prescriptions at start.
+//   • evaluateWorkout            — read-only post-workout c1RM proposals.
+//   • commitProgressionProposals — transactional commit of user-accepted proposals.
 //
-// Three entrypoints:
-//   • previewWorkout    — READ-ONLY view of the upcoming session (never writes).
-//   • prescribeWorkout  — called at workout START; consumes a pending reset
-//                         (persisting the −10% c1RM drop exactly once).
-//   • applyWorkoutResults — post-session fold; advances/seeds c1RM. Idempotent.
-//
-// All three share `routineContext` so they can never disagree about the week's
-// modifiers or the fatigue priors — a preview that showed different loads than
-// the session then prescribes is the bug class this file exists to prevent.
-//
-// Reset timing: a pending reset is consumed at PRESCRIPTION (start), not at
-// evaluation and not when merely previewing — so peeking at a workout never
-// mutates state, and the drop lands exactly when the session begins.
+// Zero hidden writes: preview, prescribe, and evaluate never mutate Dexie.
+// Only commitProgressionProposals writes c1RM changes, after explicit user confirmation.
 // ----------------------------------------------
 
-/** Everything that goes into one exercise's upcoming prescription. */
 export interface ExercisePreview {
   exerciseId: string;
   name: string;
   config?: RoutineExerciseConfig;
+  effectiveConfig: EffectiveSlotConfig;
   c1rm: number | null;
-  // The anchor before a pending reset was applied. Present ⇔ this preview
-  // applied one, so it doubles as the "reset pending" flag.
-  preResetC1rm?: number;
-  failureStreak: number;
-  prescription: ExercisePrescription | null;
-  // kg of bodyweight folded into the (total-space) c1rm; 0 unless the exercise
-  // has a bodyweightFactor and a bodyweight is known. Display context only.
+  prescription: ExercisePrescription;
+  bodyweightFactor?: number;
   bodyweightOffsetKg: number;
-  // The exercise has a bodyweightFactor but no bodyweight was ever logged, so
-  // the engine runs without the bodyweight share — worth a UI hint.
   bodyweightMissing: boolean;
 }
 
-export interface MesocyclePosition {
-  weekIndex: number; // 0-based, within the cycle
-  weekCount: number;
+export interface PeriodizationPosition {
+  mode: PeriodizationMode;
+  profile: FocusProfile;
+  sourceFocus: WorkingFocus | null;
+  weekIndex: number | null; // 0-based within cycle (block or dup-with-deload)
+  weekCount: number | null;
+  rotationIndex: number | null; // 0-based within DUP routine rotation
+  rotationCount: number | null;
   focus: PeriodizationFocus;
+  isDeload: boolean;
   workoutsThisWeek: number;
-  // Fraction (0..1) through the current mesocycle week, honoring the plan's
-  // week-boundary convention (Monday-aligned or rolling from a mid-week anchor).
   weekProgress: number;
 }
 
 export interface WorkoutPreview {
   routineId: string;
   routineName: string;
-  mesocycle: MesocyclePosition | null;
+  periodization: PeriodizationPosition | null;
+  bodyweightKg: number | null;
   exercises: ExercisePreview[];
-}
-
-/**
- * One exercise's c1RM change from a finished session, surfaced read-only in the
- * post-workout summary (the deterministic engine applies it — there is no
- * confirmation step).
- */
-export interface CalibrationChange {
-  exerciseId: string;
-  exerciseName: string;
-  reason: "seed" | "increment" | "hold" | "regression" | "recalibrate";
-  before: number | null;
-  after: number | null;
-  resetArmed?: boolean; // 3rd consecutive regression — next prescription deloads −10%
 }
 
 // ---- shared context ----
 
-/** The plan that owns a routine (active plan wins), for mesocycle context. */
+/** The plan that owns a routine (active plan wins), for periodization context. */
 async function resolveOwningPlan(routineId: string): Promise<Plan | undefined> {
   const plans = await getPlans();
   return (
@@ -126,28 +95,19 @@ async function resolveOwningPlan(routineId: string): Promise<Plan | undefined> {
 
 interface RoutineContext {
   plan: Plan | undefined;
-  mods: MesoModifiers;
+  profile: FocusProfile | null;
+  sourceFocus: WorkingFocus | null;
+  priorRoutineStartTimes: number[];
   exercises: Map<string, Exercise>;
   bodyweight: number | undefined;
-  /** Fatigue priors per routine SLOT, index-aligned with routine.exercises. */
-  slotPriors: MuscleProfile[][];
 }
 
-/**
- * Everything the prescribing paths need about a routine at time `at`. The four
- * reads are mutually independent, so they run concurrently.
- *
- * `bodyweight` is passed in as an unawaited promise rather than fetched here
- * because WHICH bodyweight differs by caller: prescribing uses the current one,
- * while re-rendering a finished session must use the one in effect AT the
- * session, or the fold stops reproducing itself. `extraExerciseIds` covers
- * exercises that were logged off-script (not in the routine).
- */
 async function routineContext(
   routine: Routine | undefined,
   at: number,
   bodyweight: Promise<number | undefined>,
   extraExerciseIds: string[] = [],
+  excludeWorkoutId?: string,
 ): Promise<RoutineContext> {
   const slotIds = routine?.exercises.map((re) => re.exerciseId) ?? [];
   const [plan, exercises, resolvedBodyweight] = await Promise.all([
@@ -155,73 +115,60 @@ async function routineContext(
     getExercisesByIds([...slotIds, ...extraExerciseIds]),
     bodyweight,
   ]);
+  const priorRoutineStartTimes =
+    plan?.periodizationMode === "dup" && routine
+      ? await getRoutineWorkoutStartTimes(routine.id, at, excludeWorkoutId)
+      : [];
+  const resolved = resolveFocusProfile(
+    plan,
+    routine?.id,
+    at,
+    priorRoutineStartTimes,
+  );
   return {
     plan,
-    mods: modifiersAt(plan, at),
+    profile: resolved.profile,
+    sourceFocus: resolved.sourceFocus,
+    priorRoutineStartTimes,
     exercises,
     bodyweight: resolvedBodyweight,
-    slotPriors: priorsBySlot(slotIds, (id) => exercises.get(id)),
   };
 }
 
-/** Render a prescription from an already-effective state (reset already applied). */
-function prescribeFrom(
-  exercise: Exercise,
-  eff: EffectiveConfig,
-  state: ProgressionState,
-  priors: MuscleProfile[],
-  bodyweightKg: number | undefined,
-): ExercisePrescription {
-  return prescribeExercise({
-    exerciseId: exercise.id,
-    model: eff.model,
-    params: eff.params,
-    rpeCeiling: eff.ceiling,
-    effectiveC1rm: state.c1rm,
-    fatigueReduction: fatigueReductionFor(exercise, eff, state, priors),
-    doubleRepCursor: state.doubleRepCursor,
-    matrix: exercise.rpeMatrix ?? DEFAULT_RPE_MATRIX,
-    bodyweightOffsetKg: bodyweightOffsetKg(
-      exercise.bodyweightFactor,
-      bodyweightKg,
-    ),
-  });
-}
+// ---- periodization position (display only) ----
 
-/** The kg to shave off the anchor given the session's prior exercises so far. */
-function fatigueReductionFor(
-  exercise: Exercise,
-  eff: EffectiveConfig,
-  state: ProgressionState,
-  priors: MuscleProfile[],
-): number {
-  if (state.c1rm == null || !priors.length) return 0;
-  return (
-    computeFatigueAdjustment({
-      reduction: eff.params.fatigueReduction,
-      unit: eff.params.fatigueReductionUnit,
-      c1rm: state.c1rm,
-      current: muscleProfileOf(exercise),
-      priors,
-    })?.reductionKg ?? 0
-  );
-}
-
-// ---- mesocycle position (display only) ----
-
-/** The display-only mesocycle position for the preview, or null. */
-export async function mesocyclePosition(
+/**
+ * Display-only periodization position for a plan (and optional routine, needed
+ * for DUP mode), or null when the plan is unperiodized / has no active profile.
+ */
+export async function periodizationPosition(
   plan: Plan | undefined,
   at: number,
-): Promise<MesocyclePosition | null> {
-  if (!plan?.mesocycle?.length) return null;
-  const len = plan.mesocycle.length;
-  const { absWeek, weekStartTs } = weekBoundary(plan, at);
+  routineId?: string,
+  priorRoutineStartTimes?: number[],
+): Promise<PeriodizationPosition | null> {
+  if (!plan || plan.periodizationMode === "none") return null;
+  const prior =
+    priorRoutineStartTimes ??
+    (plan.periodizationMode === "dup" && routineId
+      ? await getRoutineWorkoutStartTimes(routineId, at)
+      : []);
+  const resolved = resolveFocusProfile(plan, routineId, at, prior);
+  if (!resolved.profile) return null;
+
+  const { weekStartTs } = weekBoundary(plan, at);
   const inWeek = await getWorkoutsBetween(weekStartTs, weekStartTs + WEEK_MS);
+
   return {
-    weekIndex: absWeek % len,
-    weekCount: len,
-    focus: plan.mesocycle[absWeek % len].focus,
+    mode: resolved.mode,
+    profile: resolved.profile,
+    sourceFocus: resolved.sourceFocus,
+    weekIndex: resolved.weekIndex,
+    weekCount: resolved.weekCount,
+    rotationIndex: resolved.rotationIndex,
+    rotationCount: resolved.rotationCount,
+    focus: resolved.profile.focus,
+    isDeload: resolved.isDeload,
     workoutsThisWeek: inWeek.filter((w) =>
       plan.routineIds.includes(w.routineId),
     ).length,
@@ -232,9 +179,8 @@ export async function mesocyclePosition(
 // ---- entrypoints ----
 
 /**
- * Read-only preview of the upcoming workout. Computes each exercise's
- * prescription (applying any pending reset IN MEMORY so the shown weight matches
- * what the session will use) WITHOUT persisting anything.
+ * Read-only preview of the upcoming workout. Runs the exact same pure pipeline
+ * as prescribeWorkout.
  */
 export async function previewWorkout(
   routineId: string,
@@ -245,40 +191,42 @@ export async function previewWorkout(
 
   const ctx = await routineContext(routine, at, currentBodyweight());
   const [position, states] = await Promise.all([
-    mesocyclePosition(ctx.plan, at),
+    periodizationPosition(ctx.plan, at, routine.id, ctx.priorRoutineStartTimes),
     getProgressionStates(routine.exercises.map((re) => re.exerciseId)),
   ]);
 
   const exercises: ExercisePreview[] = [];
-  for (const [i, re] of routine.exercises.entries()) {
+  for (const re of routine.exercises) {
     const exercise = ctx.exercises.get(re.exerciseId);
     if (!exercise) continue;
 
-    // Non-null: getProgressionStates populates every id it was asked for.
-    const stored = states.get(re.exerciseId)!;
-    // In memory only — previewing never writes.
-    const state = consumeReset(stored, at);
+    const state = states.get(re.exerciseId)!;
+    const effective = applyFocusProfile(
+      re.config,
+      ctx.profile,
+      ctx.sourceFocus,
+    );
+    const offsetKg = bodyweightOffsetKg(
+      exercise.bodyweightFactor,
+      ctx.bodyweight,
+    );
+    const prescription = prescribeExercise({
+      exerciseId: exercise.id,
+      config: effective,
+      c1rm: state.c1rm,
+      matrix: resolveRpeMatrix(exercise.id),
+      bodyweightOffsetKg: offsetKg,
+    });
 
     exercises.push({
       exerciseId: re.exerciseId,
       name: exercise.name,
       config: re.config,
+      effectiveConfig: effective,
       c1rm: state.c1rm,
-      ...(stored.resetPending && stored.c1rm != null
-        ? { preResetC1rm: stored.c1rm }
-        : {}),
-      failureStreak: stored.regressionStreak,
-      prescription: prescribeFrom(
-        exercise,
-        effectiveConfig(re.config, ctx.mods),
-        state,
-        ctx.slotPriors[i],
-        ctx.bodyweight,
-      ),
-      bodyweightOffsetKg: bodyweightOffsetKg(
-        exercise.bodyweightFactor,
-        ctx.bodyweight,
-      ),
+      prescription,
+      bodyweightFactor: exercise.bodyweightFactor,
+      bodyweightOffsetKg: offsetKg,
       bodyweightMissing:
         (exercise.bodyweightFactor ?? 0) > 0 && ctx.bodyweight == null,
     });
@@ -287,20 +235,15 @@ export async function previewWorkout(
   return {
     routineId,
     routineName: routine.name,
-    mesocycle: position,
+    periodization: position,
+    bodyweightKg: ctx.bodyweight ?? null,
     exercises,
   };
 }
 
 /**
- * Prescribe the workout at START. Consumes any pending reset (dropping c1RM 10%)
- * and persists that consumption exactly once per exercise, inside a transaction.
- *
- * SLOT-ALIGNED with routine.exercises (null where the exercise is missing):
- * fatigue makes duplicate slots of one exercise prescribe differently once an
- * overlapping exercise sits between them, so consumers must NOT fold the result
- * into a per-exerciseId map — that would render the last slot's (reduced) loads
- * for every slot, diverging from the preview.
+ * Read-only workout prescription at start. Slot-aligned with routine.exercises
+ * (null where an exercise is missing). Has zero DB write side effects.
  */
 export async function prescribeWorkout(
   routineId: string,
@@ -309,202 +252,92 @@ export async function prescribeWorkout(
   const routine = await getRoutine(routineId);
   if (!routine) return [];
 
-  // Everything is prefetched so the transaction only spans progressionStates.
   const ctx = await routineContext(routine, at, currentBodyweight());
-
-  const prescriptions: (ExercisePrescription | null)[] = [];
-  await db.transaction("rw", db.progressionStates, async () => {
-    for (const [i, re] of routine.exercises.entries()) {
-      const exercise = ctx.exercises.get(re.exerciseId);
-      if (!exercise) {
-        prescriptions.push(null);
-        continue;
-      }
-
-      let state = await getProgressionState(re.exerciseId);
-      if (state.resetPending) {
-        // Duplicate slots: the first consume persists; the second reads it cleared.
-        state = consumeReset(state, at);
-        await putProgressionState(state);
-      }
-      prescriptions.push(
-        prescribeFrom(
-          exercise,
-          effectiveConfig(re.config, ctx.mods),
-          state,
-          ctx.slotPriors[i],
-          ctx.bodyweight,
-        ),
-      );
-    }
-  });
-  return prescriptions;
-}
-
-/** Merge duplicate exercise slots into one timestamp-sorted set list per exercise. */
-function groupSetsByExercise(workout: Workout): Map<string, LoggedSet[]> {
-  const map = new Map<string, LoggedSet[]>();
-  for (const we of workout.exercises) {
-    // An exercise that logged nothing must not reach the fold at all — it would
-    // be stamped as processed and its cold start silently consumed.
-    if (!we.sets.length) continue;
-    map.set(we.exerciseId, [...(map.get(we.exerciseId) ?? []), ...we.sets]);
-  }
-  for (const sets of map.values())
-    sets.sort((a, b) => a.timestamp - b.timestamp);
-  return map;
-}
-
-/** Index a routine's exercise configs by exercise id (first slot wins). */
-function buildConfigMap(
-  routine: Routine | undefined,
-): Map<string, RoutineExerciseConfig | undefined> {
-  const map = new Map<string, RoutineExerciseConfig | undefined>();
-  for (const re of routine?.exercises ?? []) {
-    if (!map.has(re.exerciseId)) map.set(re.exerciseId, re.config);
-  }
-  return map;
-}
-
-/** The context one exercise's fold reads, shared across the session's loop. */
-interface FoldContext {
-  workout: Workout;
-  finishedAt: number;
-  mods: MesoModifiers;
-  bodyweight: number | undefined;
-  exercises: Map<string, Exercise>;
-  configs: Map<string, RoutineExerciseConfig | undefined>;
-  priors: Map<string, MuscleProfile[]>;
-}
-
-/**
- * Fold one exercise's logged sets into its progression state, returning the
- * change to report (or null when there is nothing to report). Every exit
- * persists exactly once, including the guard-only paths — the lastWorkoutId
- * stamp is what makes re-running this session a no-op.
- */
-async function foldExercise(
-  exerciseId: string,
-  sets: LoggedSet[],
-  ctx: FoldContext,
-): Promise<CalibrationChange | null> {
-  const exercise = ctx.exercises.get(exerciseId);
-  if (!exercise) return null;
-
-  const state = await getProgressionState(exerciseId);
-  if (state.lastWorkoutId === ctx.workout.id) return null; // idempotency
-
-  const matrix = exercise.rpeMatrix ?? DEFAULT_RPE_MATRIX;
-  const offsetKg = bodyweightOffsetKg(
-    exercise.bodyweightFactor,
-    ctx.bodyweight,
+  const states = await getProgressionStates(
+    routine.exercises.map((re) => re.exerciseId),
   );
 
-  // Cold start: seed the anchor and stop — no progression on the first session.
-  // Lifted sets so the seed lands in total space.
-  if (state.c1rm == null) {
-    const seeded = seedE1rm(matrix, liftSets(sets, offsetKg));
-    await putProgressionState({
-      ...state,
-      c1rm: seeded,
-      lastWorkoutId: ctx.workout.id,
+  return routine.exercises.map((re) => {
+    const exercise = ctx.exercises.get(re.exerciseId);
+    if (!exercise) return null;
+
+    const state = states.get(re.exerciseId)!;
+    const effective = applyFocusProfile(
+      re.config,
+      ctx.profile,
+      ctx.sourceFocus,
+    );
+    return prescribeExercise({
+      exerciseId: exercise.id,
+      config: effective,
+      c1rm: state.c1rm,
+      matrix: resolveRpeMatrix(exercise.id),
+      bodyweightOffsetKg: bodyweightOffsetKg(
+        exercise.bodyweightFactor,
+        ctx.bodyweight,
+      ),
     });
-    return {
-      exerciseId,
-      exerciseName: exercise.name,
-      reason: "seed",
-      before: null,
-      after: seeded,
-    };
-  }
-
-  const config = ctx.configs.get(exerciseId);
-  if (!config) {
-    // Logged off-script (not in the routine) — can't evaluate; just guard.
-    await putProgressionState({ ...state, lastWorkoutId: ctx.workout.id });
-    return null;
-  }
-
-  const eff = effectiveConfig(config, ctx.mods);
-  const prescription = prescribeFrom(
-    exercise,
-    eff,
-    state,
-    ctx.priors.get(exerciseId) ?? [],
-    ctx.bodyweight,
-  );
-  const demonstrated = demonstratedSets(matrix, sets, offsetKg, prescription);
-  const { persisted, reason } = foldSession({
-    state,
-    eff,
-    prescription,
-    sets,
-    demonstrated,
-    workoutId: ctx.workout.id,
-    finishedAt: ctx.finishedAt,
   });
-  await putProgressionState(persisted);
-
-  // Learn the exercise's RPE curve LAST, so it never feeds this session's own
-  // prescription, evaluation, or catch-up (those all read the prior matrix).
-  // The anchor is the stable rules-driven c1RM, not the post-catch-up value.
-  const corrected = learnedRpeMatrix(matrix, demonstrated, state.c1rm);
-  if (corrected) await setExerciseRpeMatrix(exerciseId, corrected);
-
-  return {
-    exerciseId,
-    exerciseName: exercise.name,
-    reason,
-    before: state.c1rm,
-    after: persisted.c1rm,
-    resetArmed: persisted.resetPending,
-  };
 }
 
 /**
- * Post-session fold: seed or advance each exercise's c1RM from what was logged.
- * Idempotent via the per-exercise lastWorkoutId guard. Returns the c1RM changes
- * for the summary. Adherence/PRs are computed elsewhere and never enter here.
+ * Read-only post-workout evaluation. Returns user-confirmable c1RM proposals
+ * without mutating any persisted state.
  */
-export async function applyWorkoutResults(
+export async function evaluateWorkout(
   workout: Workout,
-): Promise<CalibrationChange[]> {
-  const byExercise = groupSetsByExercise(workout);
+): Promise<ProgressionProposal[]> {
   const routine = await getRoutine(workout.routineId);
+  if (!routine) return [];
 
-  // Re-render with the modifiers AS AT the session, so N/targets match what was
-  // prescribed that day (not "what week is it now"), on the bodyweight in effect
-  // then. Unlogged routine exercises still matter: they were assumed as fatigue
-  // priors when the session was prescribed, so they shape that re-render.
+  const loggedIds = workout.exercises.map((we) => we.exerciseId);
   const ctx = await routineContext(
     routine,
     workout.startTime,
     bodyweightAt(workout.startTime),
-    [...byExercise.keys()],
+    loggedIds,
+    workout.id,
   );
+  const states = await getProgressionStates([
+    ...routine.exercises.map((re) => re.exerciseId),
+    ...loggedIds,
+  ]);
 
-  const foldCtx: FoldContext = {
+  return evaluateWorkoutPure({
     workout,
-    finishedAt: workout.endTime ?? workout.startTime,
-    mods: ctx.mods,
-    bodyweight: ctx.bodyweight,
+    routine,
+    plan: ctx.plan,
     exercises: ctx.exercises,
-    configs: buildConfigMap(routine),
-    // Duplicate exercises fold to their LAST routine slot's priors — later slots
-    // overwrite earlier ones as the map is built.
-    priors: new Map(
-      (routine?.exercises ?? []).map(
-        (re, i) => [re.exerciseId, ctx.slotPriors[i]] as const,
-      ),
-    ),
-  };
+    states,
+    bodyweightKg: ctx.bodyweight,
+    priorRoutineStartTimes: ctx.priorRoutineStartTimes,
+  });
+}
 
-  const changes: CalibrationChange[] = [];
-  await db.transaction("rw", [db.progressionStates, db.exercises], async () => {
-    for (const [exerciseId, sets] of byExercise) {
-      const change = await foldExercise(exerciseId, sets, foldCtx);
-      if (change) changes.push(change);
+/**
+ * Commit ONLY the user-accepted proposals in a single Dexie transaction.
+ * Idempotent per exercise via lastWorkoutId. Passing an empty list is a no-op
+ * that leaves all c1RMs unchanged.
+ */
+export async function commitProgressionProposals(
+  workoutId: string,
+  acceptedProposals: ProgressionProposal[],
+  now: number = Date.now(),
+): Promise<void> {
+  if (!acceptedProposals.length) return;
+
+  await db.transaction("rw", db.progressionStates, async () => {
+    for (const proposal of acceptedProposals) {
+      const current = await getProgressionState(proposal.exerciseId);
+      const next = applyProposalToState(
+        current,
+        proposal.proposedC1rm,
+        workoutId,
+        now,
+      );
+      if (next !== current) {
+        await putProgressionState(next);
+      }
     }
   });
-  return changes;
 }

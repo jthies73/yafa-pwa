@@ -1,76 +1,101 @@
 ---
 title: Mesocycles & Periodization
-aliases: [Periodization, Mesocycle Planning, MesocycleSheet]
+aliases:
+  [Periodization, Mesocycle Planning, MesocycleSheet, Focus Profiles, DUP]
 tags: [yafa/planning, yafa/engine]
 area: planning
 order: 3
-updated: 2026-08-01
+updated: 2026-12-14
 ---
 
 # Mesocycles & Periodization
 
-A plan can carry a **mesocycle**: an ordered list of weeks, each with a [[concepts#Mesocycle focus|training focus]]. The core design decision: a week's focus produces **additive shifts to RPE and rep targets** — never a direct load multiplier — and the prescribed load then re-renders from the shifted targets through the [[concepts#RPE matrix|RPE matrix]]. Deload weeks are just weeks whose focus eases those targets.
+A plan controls how rep/RPE emphasis and deloads evolve over time via `periodizationMode: "none" | "block" | "dup"`. Instead of brittle additive deltas and per-field locks, periodization supplies concrete **[[concepts#Focus Profile|Focus Profiles]]** (`targetReps`, `targetRpe`, `setMultiplier`), and each routine slot opts in or out with a single `periodized` toggle. All pure periodization math lives in `src/engine/periodization.ts`.
 
-> User-facing overview: [README — Periodization & Mesocycles](../../README.md)
+> User-facing overview: [README — Periodization (Block & DUP)](../../README.md)
 
-## Model
+## Focus Profiles & default presets
 
-- `Plan.mesocycle?: MesocycleWeek[]` (`src/db/types.ts`) — absent means no periodization. Weeks are objects (`{focus}`) so per-week tuning can be added later without a migration.
-- `PeriodizationFocus` (`src/db/types.ts`): `hypertrophy` | `strength` | `peaking` | `deload`.
-- Display metadata (`FOCUS_META` with color vars and viz-only intensity/volume hints), canonical ordering (`FOCUS_ORDER`), and presets (`MESOCYCLE_PRESETS`: "Classic 6-week peak", "4-week accumulation") live in `src/config/periodization.ts`.
+Declared in `src/db/types.ts`:
 
-## Focus deltas
+- `PeriodizationFocus`: `"hypertrophy" | "strength" | "peaking" | "deload"`.
+- `FocusProfile`: `{ focus, targetReps: number | null, targetRpe: number, setMultiplier?: number }`.
 
-The shift constants live in `src/engine/constants.ts` (not in the UI):
+Default presets (`DEFAULT_FOCUS_PROFILES`, `defaultFocusProfile`, `sanitizeFocusProfile`, `formatFocusProfile`, `FOCUS_META`, `FOCUS_ORDER`, `MESOCYCLE_PRESETS`) live in `src/config/periodization.ts`. Presets pre-fill when picking a focus and are **editable per week** in Block mode or **per routine** in DUP mode:
 
-| Focus       | `MESO_RPE_DELTA` (`src/engine/constants.ts`) | `MESO_REP_DELTA` (`src/engine/constants.ts`) | Net effect                                     |
-| ----------- | -------------------------------------------- | -------------------------------------------- | ---------------------------------------------- |
-| hypertrophy | 0                                            | +1                                           | Slightly more reps at the same effort          |
-| strength    | +0.5                                         | −2                                           | Heavier: fewer reps, higher target RPE         |
-| peaking     | +1                                           | −3                                           | Heaviest: lowest reps, highest RPE             |
-| deload      | −1.5                                         | 0                                            | Same reps at much lower effort → lighter loads |
+| Focus         | Default `targetReps` | Default `targetRpe` | Default `setMultiplier` | Notes                            |
+| ------------- | -------------------- | ------------------- | ----------------------- | -------------------------------- |
+| `hypertrophy` | `10`                 | `8.0`               | `1.0`                   | Higher-rep volume emphasis       |
+| `strength`    | `5`                  | `8.5`               | `1.0`                   | Heavy compound strength emphasis |
+| `peaking`     | `2`                  | `9.0`               | `1.0`                   | Low-rep, high-intensity peak     |
+| `deload`      | `null` _(keep reps)_ | `6.5`               | `0.5` _(min 1 set)_     | Reduced intensity + half volume  |
 
-**Set counts (volume) are never periodized** — only reps and RPE shift; working-set counts stay as configured. Double progression's rep _range_ is also untouched (the engine owns it via the cursor).
+## Three periodization modes
 
-## Application pipeline
+| Mode    | Stored on `Plan` (`src/db/types.ts`)                                                              | Resolution (`resolveFocusProfile`, `src/engine/periodization.ts`)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
+| ------- | ------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `none`  | `periodizationMode: "none"`                                                                       | Returns `profile: null`. Every slot uses its own configured sets, reps, and RPE.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
+| `block` | `mesocycle: FocusProfile[]` + optional `mesocycleWeekOverride`                                    | Week index `absWeek % mesocycle.length` (negative-safe) supplies that week's `FocusProfile` to **all** routines trained that week.                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
+| `dup`   | `routineFocuses: Record<routineId, FocusProfile[]>` + `dupRotationOverride` + `deloadEveryNWeeks` | Each routine owns an ordered repeating **rotation** of Focus Profiles (e.g. _Full Body_ → `[Hypertrophy, Strength, Peaking]`) that advances across consecutive completed non-deload sessions of that routine (with tap-to-set next session override via `dupRotationOverride`). A 1-element list stays fixed for separate Heavy/Light routines. When `deloadEveryNWeeks = N` (`≥ 1`), week `N − 1` of every `N`-week cycle overrides with a deload profile preserving the current rotation step's reps (`targetRpe = 6.5`, `setMultiplier = 0.5`) without consuming a working rotation step. |
+
+## Week boundaries & manual override
+
+`weekBoundary(plan, at)` and `absoluteWeekIndex(plan, at)` (`src/engine/periodization.ts`) compute the 0-based absolute week index for a timestamp `at`:
+
+- By default, weeks measure in exact `WEEK_MS` (7-day) intervals from `plan.created_at`.
+- If `plan.mesocycleWeekOverride` is set and `at >= override.setAt`, the cycle re-anchors at `override.weekIndex` from `override.setAt` — or from `mostRecentMonday(override.setAt)` when `alignToMonday: true`.
+- `weekProgressFrom` / `weekProgressAt` compute the `0..1` fraction elapsed within the current week for UI indicators.
+
+## Applying a Focus Profile to a slot
 
 ```mermaid
 flowchart LR
-    PLAN["active plan + workout date"] --> WEEK["weekFocus<br/>(absolute week index, wraps modulo cycle)"]
-    WEEK --> MODS["focusModifiers<br/>(rpeDelta, repDelta)"]
-    MODS --> APPLY["applyMesoToParams"]
-    APPLY --> GATE{"field in LOCKABLE_FIELDS[model]<br/>and not user-locked?"}
-    GATE -->|yes| SHIFT["shift + clamp<br/>(reps ≥ 1, RPE snapped to 0.5 grid, 6–10)"]
-    GATE -->|no| SKIP["leave untouched"]
-    SHIFT --> EFF["effective params"]
-    SKIP --> EFF
+    PLAN["Plan + routineId + timestamp"] --> RESOLVE["resolveFocusProfile<br/>(none / block / dup + periodic deload)"]
+    RESOLVE --> GATE{"profile != null AND<br/>slot.periodized === true?"}
+    GATE -->|no| RAW["Return normalized slot untouched<br/>(isDeload: false)"]
+    GATE -->|yes| APPLY["applyFocusProfile"]
+    APPLY --> WORK["Working focus:<br/>override targetReps & targetRpe<br/>(backOffReps tracks if equal/unset)"]
+    APPLY --> DL["Deload focus:<br/>keep reps, set targetRpe,<br/>scale sets by setMultiplier (min 1)"]
+    WORK --> EFF["EffectiveSlotConfig"]
+    DL --> EFF
+    RAW --> EFF
 ```
 
-- `weekFocus(mesocycle, weekIndex)` (`src/engine/mesocycle.ts`) wraps modulo the cycle length (negative-safe), so a 6-week mesocycle repeats indefinitely. The week index is absolute: `floor((now − plan.created_at) / WEEK_MS)` (`absoluteWeekIndex`, `src/engine/mesocycle.ts`).
-- `focusModifiers(focus)` (`src/engine/mesocycle.ts`) reads the delta tables into a `MesoModifiers {rpeDelta, repDelta}`.
-- `applyMesoToParams(model, params, mods, lockedFields)` (`src/engine/mesocycle.ts`) returns a **new** params object. Per model: linear/none shift `targetReps` + `targetRpe`; double shifts only `targetRpe`; topset shifts `topSetTargetReps` + `topSetTargetRpe` (`backOffRpe` stays put, but derived back-off reps still move because the top set's %-of-1RM moves). Every shifted field is gated by [[concepts#lockedFields|lockedFields]] — see [[progression-models#Lockable fields|progression-models]] for the per-model lockable sets.
-- The shifted `targetRpe` becomes the _effective_ target used both for the load and for the ceiling comparison downstream ([[prescription-pipeline#Target judges, Ceiling caps|prescription-pipeline]]).
+Exact rules in `applyFocusProfile(rawConfig, profile, sourceFocus?)` (`src/engine/periodization.ts`):
+
+- **`periodized: false` (Strict opt-out — Option A)**: when `profile == null` or `base.periodized === false`, returns the normalized slot config completely untouched with `isDeload: false` — even during a deload week. Non-periodized accessories keep their own reps, RPE, set counts, and normal progression eligibility (closed ticket: `docs/tickets/deload-non-periodized-slots.md`).
+- **`periodized: true` — Working focus (`hypertrophy` / `strength` / `peaking`)**:
+  - Replaces `targetReps` (using `config.focusReps[profile.focus]` when set on the slot, else `profile.targetReps`, clamped ≥ 1) and `targetRpe` (snapped via `snapRpe`).
+  - For `topset_backoff`, overrides the top set's reps and RPE; `backOffReps` updates alongside `targetReps` when it was unset or matched the slot's base `targetReps`, and stays independent when configured to a distinct custom rep count.
+  - Working weeks keep each slot's configured `targetSets` / `backOffSets` (`setMultiplier = 1.0`).
+- **`periodized: true` — Deload focus (`focus === "deload"`)**:
+  - Keeps effective reps (`config.focusReps[sourceFocus]` if configured on the slot, else `profile.targetReps ?? base.targetReps` — where `sourceFocus` is the preceding working week in Block mode or the current rotation step in DUP mode).
+  - Sets `targetRpe = snapRpe(profile.targetRpe)` (default `6.5`).
+  - Scales working sets (`straight`) or back-off sets (`topset_backoff`, when `> 0`) by `setMultiplier` (default `0.5`, clamped to at least `1` set via `max(1, round(sets × mult))`).
+  - Sets `isDeload: true`, which tells post-workout evaluation to suppress normal `progress` and `reset_recommended` proposals (allowing only `seed` on cold start or `recalibrate` on >±10% divergence; see [[applying-results]]).
 
 ## Where it hooks in
 
-Both engine entrypoints resolve the owning plan (active plan wins), derive the week's modifiers as of the workout date, and apply them inside `effectiveConfig` (internal, `src/engine/service.ts`) right after normalization — so preview, prescription, and post-session re-rendering all see the same shifted targets. `applyWorkoutResults` re-derives the modifiers **as of the session's `startTime`**, not "now", so late evaluation can't judge a session against the wrong week. The preview surfaces a `MesocyclePosition` (`src/engine/service.ts`) — week index, cycle length, focus — for display.
-
-Analytics can also bucket charts by mesocycle ([[analytics#Chart pipeline|analytics]]).
+- `routineContext` (`src/engine/service.ts`) resolves the owning plan (active plan wins) and calls `resolveFocusProfile(plan, routine.id, at)` once for `previewWorkout`, `prescribeWorkout`, and `evaluateWorkout`.
+- `evaluateWorkout` / `evaluateWorkoutPure` always resolve the profile **as of `workout.startTime`**, not "now", so late evaluation judges against the week and focus that were active when the session began.
+- `periodizationPosition` (`src/engine/service.ts`) packages `PeriodizationPosition` (mode, profile, week index/count, deload flag, workouts this week, week progress) for `WorkoutPreviewSheet.vue`.
+- Analytics (`activeMesocycleSpec` in `src/analytics/service.ts`) supports `mesocycle` chart bucketing for both `block` plans (cycle length = `mesocycle.length`) and `dup` plans with `deloadEveryNWeeks` set (cycle length = `deloadEveryNWeeks`).
 
 ## UI
 
-- **`MesocycleSheet.vue`** — the visual week planner: add/remove/drag-reorder weeks, per-week 4-button focus selector (colored via `FOCUS_META`), preset buttons, and a live `MesocycleChart.vue` preview. It edits a deep clone and emits `save(weeks)`; `PlanDetailsPage.vue` persists via `setPlanMesocycle`. The sheet only allocates focuses — the deltas above are engine constants.
-- **`ExerciseConfigSheet.vue`** shows lock toggles and a periodization hint banner only when the routine is actually periodized (`periodizationEnabled`, see [[plans-and-routines#Invariants|plans-and-routines]]).
-- **`WorkoutPreviewSheet.vue`** shows the current week's focus and modifier arrows before starting a session.
+- **`MesocycleSheet.vue`** — periodization editor: `None` / `Block` / `DUP` segmented mode picker; Block week builder with presets (`MESOCYCLE_PRESETS`), drag-reorder, per-week editable `FocusProfileEditor.vue`, manual current-week override (with Monday alignment), and live `MesocycleChart.vue`; DUP per-routine Focus Profile rotations (`DUP_ROTATION_PRESETS`, `+ Add session focus`, tap `S#` to set next session focus) and periodic deload interval (`deloadEveryNWeeks`). Saves via `setPlanPeriodization` and `setPlanWeekOverride`.
+- **`ExerciseConfigSheet.vue`** — places **Follow Plan Periodization** (`periodized`) above the target inputs when `periodizationEnabled` is true. While `periodized` is On, hides plan-controlled `Reps` and `Target RPE` fields and offers an optional **Reps per Focus** (`Plan Default` / `Custom`) override for lifts needing their own rep ranges per phase (`focusReps`).
+- **`WorkoutPreviewSheet.vue`** — displays the active Focus Profile banner (mode, Block week or DUP rotation step `Session X of Y`, reps @ RPE, deload badge) before starting.
 
 ## Key functions
 
-| Function                            | File                          | Note                           |
-| ----------------------------------- | ----------------------------- | ------------------------------ |
-| `focusModifiers`                    | `src/engine/mesocycle.ts`     | Focus → `{rpeDelta, repDelta}` |
-| `weekFocus`                         | `src/engine/mesocycle.ts`     | Cycle wrap, negative-safe      |
-| `applyMesoToParams`                 | `src/engine/mesocycle.ts`     | Lock-aware additive shift      |
-| `MESO_RPE_DELTA` / `MESO_REP_DELTA` | `src/engine/constants.ts`     | The delta tables               |
-| `LOCKABLE_FIELDS`                   | `src/config/periodization.ts` | What a lock protects           |
-| `MESOCYCLE_PRESETS`                 | `src/config/periodization.ts` | Sheet presets                  |
-| `mesocyclePosition` (internal)      | `src/engine/service.ts`       | Preview's week/focus display   |
+| Function                                         | File                          | Note                                                    |
+| ------------------------------------------------ | ----------------------------- | ------------------------------------------------------- |
+| `resolveFocusProfile`                            | `src/engine/periodization.ts` | Resolves `none` / `block` / `dup` (+ periodic deload)   |
+| `applyFocusProfile`                              | `src/engine/periodization.ts` | Applies Focus Profile to a slot (`EffectiveSlotConfig`) |
+| `weekBoundary` / `absoluteWeekIndex`             | `src/engine/periodization.ts` | Calendar + `mesocycleWeekOverride` week math            |
+| `mostRecentMonday` / `weekProgressFrom`          | `src/engine/periodization.ts` | Monday snapping and intra-week progress                 |
+| `DEFAULT_FOCUS_PROFILES` / `defaultFocusProfile` | `src/config/periodization.ts` | Focus presets                                           |
+| `sanitizeFocusProfile` / `formatFocusProfile`    | `src/config/periodization.ts` | Range clamping and compact/full display formatting      |
+| `MESOCYCLE_PRESETS`                              | `src/config/periodization.ts` | Block-mode starter presets                              |
+| `periodizationPosition`                          | `src/engine/service.ts`       | Preview's week/focus/deload display                     |

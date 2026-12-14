@@ -3,6 +3,12 @@ import { APP_VERSION } from "../config/version";
 import { readZipText } from "../utils/zip";
 import { deepEqual } from "../utils/deepEqual";
 import {
+  migrateExerciseRecord,
+  migratePlanRecord,
+  migrateProgressionStateRecord,
+  migrateRoutineRecord,
+} from "./migrations";
+import {
   applyPortableSettings,
   readPortableSettings,
   type PortableSettings,
@@ -144,7 +150,16 @@ export async function exportData(): Promise<BackupFile> {
  */
 export function normalizeBackupData(data: BackupFile["data"]): void {
   for (const e of data.exercises ?? []) {
-    e.bodyweightFactor ??= 0;
+    migrateExerciseRecord(e as unknown as Record<string, unknown>);
+  }
+  for (const r of data.routines ?? []) {
+    migrateRoutineRecord(r as unknown as Record<string, unknown>);
+  }
+  for (const p of data.plans ?? []) {
+    migratePlanRecord(p as unknown as Record<string, unknown>);
+  }
+  for (const s of data.progressionStates ?? []) {
+    migrateProgressionStateRecord(s as unknown as Record<string, unknown>);
   }
   // The Bodyweight system flag must survive merging a backup created while
   // bodyweight was an ordinary (pre-v11) type.

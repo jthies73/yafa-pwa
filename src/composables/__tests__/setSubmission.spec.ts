@@ -1,10 +1,12 @@
 import { describe, it, expect } from "vitest";
-import { effectScope } from "vue";
+import { effectScope, nextTick } from "vue";
 import type { PrescribedSet } from "../../engine/prescription";
 import {
   useWorkoutTracker,
   nextUnfinishedSet,
+  prescribedSetEntry,
   setValid,
+  syncBackoffsFromTopSet,
   type SetEntry,
   type ExerciseCard,
 } from "../useWorkoutTracker";
@@ -155,6 +157,209 @@ describe("proposalFor", () => {
     withTracker((t) => {
       const c = card("a", [setEntry({ id: "cur", target })]);
       expect(t.proposalFor(c, 0)).toBeNull();
+    });
+  });
+
+  it("never offers a green-dot proposal on back-off sets", () => {
+    withTracker((t) => {
+      const backoffTarget: PrescribedSet = {
+        reps: 5,
+        rpe: null,
+        weight: 90,
+        role: "backoff",
+        provisional: false,
+        backoffFraction: 0.9,
+      };
+      const c = card("a", [
+        doneSet({ id: "top", weight: "100", rpe: "9.5", target }),
+        setEntry({ id: "b1", reps: "5", weight: "90", target: backoffTarget }),
+      ]);
+      expect(t.proposalFor(c, 1)).toBeNull();
+    });
+  });
+});
+
+// ── Live top-set → back-off derivation ────────────────────────────────────────
+
+const topSetBackoffCard = (opts?: {
+  prescribedTop?: number | null;
+  provisionalBackoff?: number | null;
+  backoffFraction?: number;
+  backOffCount?: number;
+}): ExerciseCard => {
+  const prescribedTop =
+    opts?.prescribedTop === undefined ? 100 : opts.prescribedTop;
+  const fraction = opts?.backoffFraction ?? 0.9;
+  const provisionalBackoff =
+    opts?.provisionalBackoff === undefined
+      ? prescribedTop != null
+        ? Math.round(prescribedTop * fraction * 10) / 10
+        : null
+      : opts.provisionalBackoff;
+  const backOffCount = opts?.backOffCount ?? 2;
+
+  const topEntry = prescribedSetEntry({
+    reps: 5,
+    rpe: 8.5,
+    weight: prescribedTop,
+    role: "top",
+  });
+  const backoffs = Array.from({ length: backOffCount }, () =>
+    prescribedSetEntry({
+      reps: 5,
+      rpe: null,
+      weight: provisionalBackoff,
+      role: "backoff",
+      provisional: true,
+      backoffFraction: fraction,
+    }),
+  );
+  return card("top-card", [topEntry, ...backoffs]);
+};
+
+describe("syncBackoffsFromTopSet", () => {
+  it("recalculates provisional back-offs from actual top-set weight and clears provisional flag", () => {
+    const c = topSetBackoffCard({ prescribedTop: 100, backoffFraction: 0.9 });
+    // Before completion: provisional 90 kg
+    expect(c.sets[1].weight).toBe("90");
+    expect(c.sets[1].target?.provisional).toBe(true);
+
+    // Lifter hits 105 kg on the top set
+    c.sets[0].weight = "105";
+    c.sets[0].done = true;
+    syncBackoffsFromTopSet(c);
+
+    expect(c.sets[1].weight).toBe("94.5");
+    expect(c.sets[1].target?.weight).toBe(94.5);
+    expect(c.sets[1].target?.provisional).toBe(false);
+    expect(c.sets[2].weight).toBe("94.5");
+    expect(c.sets[2].target?.provisional).toBe(false);
+  });
+
+  it("recalculates only still-incomplete back-offs when the top set is edited, never overwriting completed ones", () => {
+    const c = topSetBackoffCard({ prescribedTop: 100, backoffFraction: 0.9 });
+    c.sets[0].weight = "105";
+    c.sets[0].done = true;
+    syncBackoffsFromTopSet(c);
+
+    // Complete first back-off at 94.5 kg
+    c.sets[1].done = true;
+    c.sets[1].completedAt = 2000;
+
+    // Correct top set weight to 100 kg
+    c.sets[0].weight = "100";
+    syncBackoffsFromTopSet(c);
+
+    // Completed back-off stays untouched at 94.5 kg
+    expect(c.sets[1].weight).toBe("94.5");
+    expect(c.sets[1].target?.weight).toBe(94.5);
+    // Remaining incomplete back-off recalculates to 90 kg
+    expect(c.sets[2].weight).toBe("90");
+    expect(c.sets[2].target?.weight).toBe(90);
+    expect(c.sets[2].target?.provisional).toBe(false);
+  });
+
+  it("fills empty cold-start back-offs immediately when top set is completed", () => {
+    const c = topSetBackoffCard({
+      prescribedTop: null,
+      provisionalBackoff: null,
+      backoffFraction: 0.85,
+    });
+    expect(c.sets[1].weight).toBe("");
+    expect(c.sets[1].target?.provisional).toBe(true);
+
+    c.sets[0].weight = "80";
+    c.sets[0].done = true;
+    syncBackoffsFromTopSet(c);
+
+    expect(c.sets[1].weight).toBe("68");
+    expect(c.sets[1].target?.weight).toBe(68);
+    expect(c.sets[1].target?.provisional).toBe(false);
+  });
+
+  it("applies the percentage drop in total-load space for bodyweight-offset exercises", () => {
+    // bodyweightOffset = 80 kg, actual added top weight = 20 kg → total = 100 kg
+    // 10% drop → 90 kg total → 10 kg added
+    const c = topSetBackoffCard({ prescribedTop: 15, backoffFraction: 0.9 });
+    c.sets[0].weight = "20";
+    c.sets[0].done = true;
+    syncBackoffsFromTopSet(c, 80);
+
+    expect(c.sets[1].weight).toBe("10");
+    expect(c.sets[1].target?.weight).toBe(10);
+    expect(c.sets[1].target?.provisional).toBe(false);
+  });
+
+  it("reverts incomplete back-offs to provisional when the top set is un-completed, keeping completed ones intact", () => {
+    const c = topSetBackoffCard({ prescribedTop: 100, backoffFraction: 0.9 });
+    c.sets[0].weight = "110";
+    c.sets[0].done = true;
+    syncBackoffsFromTopSet(c);
+    expect(c.sets[1].weight).toBe("99");
+    expect(c.sets[2].weight).toBe("99");
+
+    // Finish B1, then undo the top set
+    c.sets[1].done = true;
+    c.sets[0].done = false;
+    syncBackoffsFromTopSet(c);
+
+    expect(c.sets[1].weight).toBe("99");
+    expect(c.sets[1].target?.provisional).toBe(false);
+    expect(c.sets[2].weight).toBe("90");
+    expect(c.sets[2].target?.weight).toBe(90);
+    expect(c.sets[2].target?.provisional).toBe(true);
+  });
+});
+
+describe("useWorkoutTracker live derivation & cold-start governor", () => {
+  it("completeSet / toggleSet and reactive top-set weight edits keep incomplete back-offs synced", async () => {
+    const scope = effectScope();
+    try {
+      const tracker = scope.run(() => useWorkoutTracker())!;
+      const c = topSetBackoffCard({ prescribedTop: 100, backoffFraction: 0.9 });
+      tracker.cards.value = [c];
+      await nextTick();
+
+      // Complete top set at 105 kg
+      tracker.cards.value[0].sets[0].weight = "105";
+      tracker.completeSet(tracker.cards.value[0], 0);
+      expect(tracker.cards.value[0].sets[1].weight).toBe("94.5");
+      expect(tracker.cards.value[0].sets[1].target?.provisional).toBe(false);
+
+      // Edit completed top set weight in place (blur without pressing Enter)
+      tracker.cards.value[0].sets[0].weight = "110";
+      await nextTick();
+      expect(tracker.cards.value[0].sets[1].weight).toBe("99");
+      expect(tracker.cards.value[0].sets[2].weight).toBe("99");
+
+      // Undo top set via toggleSet → incomplete back-offs revert to provisional 90 kg
+      tracker.toggleSet(tracker.cards.value[0], 0);
+      expect(tracker.cards.value[0].sets[1].weight).toBe("90");
+      expect(tracker.cards.value[0].sets[1].target?.provisional).toBe(true);
+    } finally {
+      scope.stop();
+    }
+  });
+
+  it("cold-start straight-set governor auto-fills remaining empty sets from set 1", () => {
+    withTracker((t) => {
+      const straightTarget: PrescribedSet = {
+        reps: 8,
+        rpe: 8,
+        weight: null,
+        role: "straight",
+      };
+      const c = card("straight-cold", [
+        prescribedSetEntry(straightTarget),
+        prescribedSetEntry(straightTarget),
+        prescribedSetEntry(straightTarget),
+      ]);
+      c.sets[0].weight = "60";
+      t.completeSet(c, 0);
+
+      expect(c.sets[1].weight).toBe("60");
+      expect(c.sets[1].target?.weight).toBe(60);
+      expect(c.sets[2].weight).toBe("60");
     });
   });
 });

@@ -6,16 +6,25 @@ import { db } from "../db/db";
 import type {
   Routine,
   Exercise,
+  FocusProfile,
+  PeriodizationMode,
   RoutineExercise,
   RoutineExerciseConfig,
-  ProgressionParams,
+  WorkingFocus,
 } from "../db/types";
 import { useSortableList } from "../composables/useSortableList";
+import { FOCUS_META, formatFocusProfile } from "../config/periodization";
+import {
+  applyFocusProfile,
+  resolveFocusProfile,
+  type ResolvedPeriodization,
+} from "../engine/periodization";
 import {
   updateRoutine,
   deleteRoutine,
   createExercise,
   getExercisesByIds,
+  getRoutineWorkoutStartTimes,
   updateExerciseNotes,
   type RoutineInput,
   type ExerciseInput,
@@ -33,9 +42,11 @@ const router = useRouter();
 // --- Live data ---
 const routine = ref<Routine | null>(null);
 const exercisesMap = ref<Record<string, Exercise>>({});
-// True when some plan that includes this routine has a configured mesocycle —
-// only then can periodization modify (and thus the user lock) exercise fields.
+// Periodization context from the owning plan (active plan wins).
 const periodizationEnabled = ref(false);
+const planPeriodizationMode = ref<PeriodizationMode>("none");
+const activePeriodization = ref<ResolvedPeriodization | null>(null);
+const planFocusDefaults = ref<Partial<Record<WorkingFocus, number>>>({});
 const loading = ref(true);
 let subscription: { unsubscribe(): void } | undefined;
 
@@ -48,10 +59,43 @@ onMounted(() => {
     );
 
     const plans = await db.plans.toArray();
-    const periodized = plans.some(
-      (p) => p.routineIds.includes(r.id) && (p.mesocycle?.length ?? 0) > 0,
-    );
-    return { routine: r, exercisesMap: eMap, periodizationEnabled: periodized };
+    const owningPlan =
+      plans.find((p) => p.active && p.routineIds.includes(r.id)) ??
+      plans.find((p) => p.routineIds.includes(r.id));
+    const mode: PeriodizationMode = owningPlan?.periodizationMode ?? "none";
+    const now = Date.now();
+    const prior =
+      mode === "dup" ? await getRoutineWorkoutStartTimes(r.id, now) : [];
+    const resolved = owningPlan
+      ? resolveFocusProfile(owningPlan, r.id, now, prior)
+      : null;
+
+    // Collect the plan's configured reps per working focus as placeholders.
+    const focusDefaults: Partial<Record<WorkingFocus, number>> = {};
+    const sourceProfiles: FocusProfile[] =
+      mode === "block"
+        ? (owningPlan?.mesocycle ?? [])
+        : mode === "dup"
+          ? (owningPlan?.routineFocuses?.[r.id] ?? [])
+          : [];
+    for (const prof of sourceProfiles) {
+      if (
+        prof.focus !== "deload" &&
+        prof.targetReps != null &&
+        focusDefaults[prof.focus] == null
+      ) {
+        focusDefaults[prof.focus] = prof.targetReps;
+      }
+    }
+
+    return {
+      routine: r,
+      exercisesMap: eMap,
+      periodizationEnabled: mode !== "none",
+      planPeriodizationMode: mode,
+      activePeriodization: resolved,
+      planFocusDefaults: focusDefaults,
+    };
   }).subscribe({
     next: (result) => {
       loading.value = false;
@@ -59,6 +103,9 @@ onMounted(() => {
         routine.value = result.routine;
         exercisesMap.value = result.exercisesMap;
         periodizationEnabled.value = result.periodizationEnabled;
+        planPeriodizationMode.value = result.planPeriodizationMode;
+        activePeriodization.value = result.activePeriodization;
+        planFocusDefaults.value = result.planFocusDefaults;
       }
     },
     error: (err) => {
@@ -174,16 +221,20 @@ const toPlainConfig = (
   cfg?: RoutineExerciseConfig,
 ): RoutineExerciseConfig | undefined => {
   if (!cfg) return undefined;
-  // notes are no longer stored per routine slot — they live on the exercise
-  // (Exercise.notes) and are saved via handleSaveNotes.
   return {
-    progressionModel: cfg.progressionModel,
-    progressionParams: {
-      ...cfg.progressionParams,
-    } as unknown as ProgressionParams,
-    ...(cfg.lockedFields?.length
-      ? { lockedFields: [...cfg.lockedFields] }
+    setStructure: cfg.setStructure,
+    targetSets: cfg.targetSets,
+    targetReps: cfg.targetReps,
+    targetRpe: cfg.targetRpe,
+    ...(cfg.backOffSets !== undefined ? { backOffSets: cfg.backOffSets } : {}),
+    ...(cfg.backOffReps !== undefined ? { backOffReps: cfg.backOffReps } : {}),
+    ...(cfg.percentageDrop !== undefined
+      ? { percentageDrop: cfg.percentageDrop }
       : {}),
+    weightIncrement: cfg.weightIncrement,
+    incrementUnit: cfg.incrementUnit,
+    drivesProgression: cfg.drivesProgression,
+    periodized: cfg.periodized,
   };
 };
 
@@ -256,25 +307,51 @@ useSortableList(exerciseListEl, {
 });
 
 // --- Display helpers ---
+const activeFocusProfile = computed<FocusProfile | null>(
+  () => activePeriodization.value?.profile ?? null,
+);
+const activeSourceFocus = computed<WorkingFocus | null>(
+  () => activePeriodization.value?.sourceFocus ?? null,
+);
+
 const getProgressionLabel = (config?: RoutineExerciseConfig) => {
   if (!config) return "Not configured";
-  if (config.progressionModel === "linear") return "Linear Progression";
-  if (config.progressionModel === "double") return "Double Progression";
-  if (config.progressionModel === "topset_backoff")
-    return "Top Set + Back-Off Progression";
-  return "Custom";
+  const parts: string[] = [
+    config.setStructure === "topset_backoff"
+      ? "Top Set + Back-Off"
+      : "Straight Sets",
+  ];
+  if (!config.drivesProgression) parts.push("Static");
+  if (periodizationEnabled.value && !config.periodized) parts.push("Fixed");
+  if (periodizationEnabled.value && config.periodized && config.focusReps) {
+    parts.push("Custom reps");
+  }
+  return parts.join(" · ");
 };
 
 const getSummary = (config?: RoutineExerciseConfig) => {
-  if (!config?.progressionParams) return "—";
-  const p = config.progressionParams as unknown as Record<string, number>;
-  if (config.progressionModel === "linear")
-    return `${p.targetSets} × ${p.targetReps}`;
-  if (config.progressionModel === "double")
-    return `${p.targetSets} × ${p.minReps}–${p.maxReps}`;
-  if (config.progressionModel === "topset_backoff")
-    return `1 × ${p.topSetTargetReps} + ${p.backOffSets}×`;
-  return "—";
+  if (!config) return "—";
+  const eff =
+    periodizationEnabled.value && config.periodized && activeFocusProfile.value
+      ? applyFocusProfile(
+          config,
+          activeFocusProfile.value,
+          activeSourceFocus.value,
+        )
+      : null;
+  if (config.setStructure === "topset_backoff") {
+    const reps = eff ? eff.targetReps : config.targetReps;
+    const backOffs = eff ? eff.backOffSets : (config.backOffSets ?? 3);
+    const backOffReps = eff
+      ? eff.backOffReps
+      : (config.backOffReps ?? config.targetReps);
+    const rpe = eff ? eff.targetRpe : config.targetRpe;
+    return `1×${reps} + ${backOffs}×${backOffReps} @ ${rpe}`;
+  }
+  const sets = eff ? eff.targetSets : config.targetSets;
+  const reps = eff ? eff.targetReps : config.targetReps;
+  const rpe = eff ? eff.targetRpe : config.targetRpe;
+  return `${sets} × ${reps} @ ${rpe}`;
 };
 </script>
 
@@ -307,12 +384,66 @@ const getSummary = (config?: RoutineExerciseConfig) => {
         v-if="routine"
         class="flex flex-col gap-3 md:flex-row md:items-start md:justify-between"
       >
-        <div class="min-w-0 mb-3">
+        <div class="min-w-0 mb-3 flex flex-col gap-2">
           <h1
             class="text-3xl font-bold tracking-tight text-text-h-light dark:text-text-h-dark"
           >
             {{ routine.name }}
           </h1>
+          <div
+            v-if="activeFocusProfile && activePeriodization"
+            class="flex flex-wrap items-center gap-2"
+          >
+            <span
+              class="inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-bold"
+              :style="{
+                color: FOCUS_META[activeFocusProfile.focus].colorVar,
+                backgroundColor: `color-mix(in srgb, ${FOCUS_META[activeFocusProfile.focus].colorVar} 14%, transparent)`,
+              }"
+            >
+              <span>{{ FOCUS_META[activeFocusProfile.focus].label }}</span>
+              <span class="font-mono font-semibold">
+                · {{ formatFocusProfile(activeFocusProfile) }}
+              </span>
+            </span>
+            <span
+              v-if="planPeriodizationMode === 'dup'"
+              class="font-mono text-xs text-text-light dark:text-text-dark opacity-60"
+            >
+              DUP<template
+                v-if="
+                  !activePeriodization.isDeload &&
+                  activePeriodization.rotationIndex != null &&
+                  activePeriodization.rotationCount != null &&
+                  activePeriodization.rotationCount > 1
+                "
+              >
+                · Session {{ activePeriodization.rotationIndex + 1 }}/{{
+                  activePeriodization.rotationCount
+                }}</template
+              ><template
+                v-if="
+                  activePeriodization.weekIndex != null &&
+                  activePeriodization.weekCount != null
+                "
+              >
+                · Week {{ activePeriodization.weekIndex + 1 }}/{{
+                  activePeriodization.weekCount
+                }}</template
+              >
+            </span>
+            <span
+              v-else-if="
+                activePeriodization.weekIndex != null &&
+                activePeriodization.weekCount != null
+              "
+              class="font-mono text-xs text-text-light dark:text-text-dark opacity-60"
+            >
+              Block · Week {{ activePeriodization.weekIndex + 1 }}/{{
+                activePeriodization.weekCount
+              }}
+            </span>
+          </div>
         </div>
         <div class="flex items-center gap-2 self-start md:shrink-0">
           <button
@@ -528,6 +659,9 @@ const getSummary = (config?: RoutineExerciseConfig) => {
     :initial-config="initialConfig"
     :initial-notes="exercisesMap[configExerciseId]?.notes"
     :periodization-enabled="periodizationEnabled"
+    :active-focus-profile="activeFocusProfile"
+    :active-source-focus="activeSourceFocus"
+    :plan-focus-defaults="planFocusDefaults"
     @save="handleSaveConfig"
     @save-notes="handleSaveNotes"
     @remove="handleRemoveExercise"

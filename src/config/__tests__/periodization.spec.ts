@@ -1,5 +1,11 @@
 import { describe, it, expect } from "vitest";
-import { FOCUS_META, FOCUS_ORDER, MESOCYCLE_PRESETS } from "../periodization";
+import {
+  FOCUS_META,
+  FOCUS_ORDER,
+  MESOCYCLE_PRESETS,
+  formatFocusProfile,
+  sanitizeFocusProfile,
+} from "../periodization";
 import type { PeriodizationFocus } from "../../db/types";
 
 const FOCUSES = Object.keys(FOCUS_META) as PeriodizationFocus[];
@@ -49,5 +55,89 @@ describe("periodization focus config", () => {
         expect(FOCUSES).toContain(week.focus);
       }
     }
+  });
+
+  it("sanitizeFocusProfile clamps reps, snaps RPE to 0.5 steps, and preserves deload null reps", () => {
+    expect(
+      sanitizeFocusProfile({
+        focus: "strength",
+        targetReps: 0,
+        targetRpe: 8.3,
+        setMultiplier: 1.0,
+      }),
+    ).toEqual({
+      focus: "strength",
+      targetReps: 1,
+      targetRpe: 8.5,
+      setMultiplier: 1.0,
+    });
+
+    expect(
+      sanitizeFocusProfile({
+        focus: "peaking",
+        targetReps: 2.7,
+        targetRpe: 12,
+      }),
+    ).toEqual({
+      focus: "peaking",
+      targetReps: 3,
+      targetRpe: 10,
+      setMultiplier: 1.0,
+    });
+
+    expect(
+      sanitizeFocusProfile({
+        focus: "deload",
+        targetReps: 8,
+        targetRpe: 5.2,
+        setMultiplier: 0.05,
+      }),
+    ).toEqual({
+      focus: "deload",
+      targetReps: null,
+      targetRpe: 6,
+      setMultiplier: 0.1,
+    });
+  });
+
+  it("formatFocusProfile renders working and deload profiles cleanly", () => {
+    expect(
+      formatFocusProfile({
+        focus: "strength",
+        targetReps: 5,
+        targetRpe: 8.5,
+        setMultiplier: 1.0,
+      }),
+    ).toBe("5 reps @ RPE 8.5");
+    expect(
+      formatFocusProfile(
+        {
+          focus: "strength",
+          targetReps: 5,
+          targetRpe: 8.5,
+          setMultiplier: 1.0,
+        },
+        true,
+      ),
+    ).toBe("5 @ 8.5");
+    expect(
+      formatFocusProfile({
+        focus: "deload",
+        targetReps: null,
+        targetRpe: 6.5,
+        setMultiplier: 0.5,
+      }),
+    ).toBe("RPE 6.5 · 50% sets");
+    expect(
+      formatFocusProfile(
+        {
+          focus: "deload",
+          targetReps: null,
+          targetRpe: 6.5,
+          setMultiplier: 0.5,
+        },
+        true,
+      ),
+    ).toBe("RPE 6.5 · 50%");
   });
 });

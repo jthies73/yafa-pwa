@@ -15,7 +15,9 @@ import type { ExerciseCard } from "./useWorkoutTracker";
 export const ACTIVE_WORKOUT_KEY = "yafa:activeWorkout";
 // Bump to invalidate snapshots whose shape this code can no longer read.
 // v2: prescriptions became a slot-aligned array (was keyed by exerciseId).
-export const SNAPSHOT_VERSION = 2;
+// v3: engine rework simplified RoutineExerciseConfig & ExercisePrescription shapes.
+// v4: live top-set → back-off derivation & provisional back-off target state.
+export const SNAPSHOT_VERSION = 4;
 
 // The complete running session. `cards`/`addedNames` carry the tracker's live
 // state (incl. pending inputs and adjusted targets) — `activeWorkout.exercises`

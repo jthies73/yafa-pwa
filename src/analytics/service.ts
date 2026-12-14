@@ -52,17 +52,26 @@ export interface ChartSeries {
 
 /**
  * The active plan's mesocycle as a bucketing grid (anchored to the plan's
- * created_at, like engine/mesocycle.ts), or undefined when no active plan has
+ * created_at, like engine/periodization.ts), or undefined when no active plan has
  * one — the config UI uses this to disable the Mesocycle bucket option.
  */
 export async function activeMesocycleSpec(): Promise<
   MesocycleSpec | undefined
 > {
   const plans = await db.plans.toArray();
-  const active = plans.find((p) => p.active && p.mesocycle?.length);
-  return active
-    ? { anchor: active.created_at, weeks: active.mesocycle!.length }
-    : undefined;
+  const active = plans.find((p) => p.active);
+  if (!active) return undefined;
+  if (active.periodizationMode === "block" && active.mesocycle?.length) {
+    return { anchor: active.created_at, weeks: active.mesocycle.length };
+  }
+  if (
+    active.periodizationMode === "dup" &&
+    active.deloadEveryNWeeks &&
+    active.deloadEveryNWeeks > 0
+  ) {
+    return { anchor: active.created_at, weeks: active.deloadEveryNWeeks };
+  }
+  return undefined;
 }
 
 /** Loads, filters and aggregates the series behind one configured chart. */
@@ -137,9 +146,8 @@ export async function buildChartSeries(
 
 /**
  * Assembles the post-workout summary for a just-finished session. MUST be
- * called BEFORE the workout is persisted and BEFORE applyWorkoutResults runs,
- * so that `history` excludes the current session and PR comparisons use the
- * pre-learning matrices consistently for both current and historical sets.
+ * called BEFORE the workout is persisted so that `history` excludes the
+ * current session for PR comparisons.
  */
 export async function buildWorkoutSummary(
   workout: Workout,

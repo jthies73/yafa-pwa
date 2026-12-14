@@ -70,11 +70,42 @@ describe("writeWorkoutSnapshot / readWorkoutSnapshot", () => {
   it("returns null on a stale snapshot version", () => {
     const stale = JSON.stringify({
       ...snapshot(),
-      version: SNAPSHOT_VERSION + 1,
+      version: SNAPSHOT_VERSION - 1,
     });
     expect(
       readWorkoutSnapshot(fakeStore({ [ACTIVE_WORKOUT_KEY]: stale })),
     ).toBeNull();
+  });
+
+  it("round-trips provisional and confirmed back-off targets", () => {
+    const store = fakeStore();
+    const s = snapshot();
+    s.cards[0].sets.push({
+      id: "b1",
+      reps: "5",
+      weight: "90",
+      rpe: "",
+      done: false,
+      completedAt: null,
+      target: {
+        reps: 5,
+        rpe: null,
+        weight: 90,
+        role: "backoff",
+        provisional: true,
+        backoffFraction: 0.9,
+      },
+    });
+    writeWorkoutSnapshot(store, s);
+    const read = readWorkoutSnapshot(store);
+    expect(read?.cards[0].sets[1].target).toEqual({
+      reps: 5,
+      rpe: null,
+      weight: 90,
+      role: "backoff",
+      provisional: true,
+      backoffFraction: 0.9,
+    });
   });
 
   it("returns null when the workout id is missing", () => {

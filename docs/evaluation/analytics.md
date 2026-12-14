@@ -4,12 +4,12 @@ aliases: [Analytics, Adherence, Workout Summary, PRs, Charts]
 tags: [yafa/evaluation]
 area: evaluation
 order: 2
-updated: 2026-07-09
+updated: 2026-12-14
 ---
 
 # Analytics
 
-Everything in `src/analytics/` is a **read-only view over history**. The firewall invariant comes first because it shapes the whole module: [[concepts#Adherence|adherence]] scores, PRs, and chart aggregations **never feed progression** — c1RM moves only through the deterministic rules in [[applying-results]]. Analytics may reuse engine _math_ (`impliedE1rm`, `isQualifyingSet`, the `comparison.ts` deviation helpers) but never engine _state transitions_.
+Everything in `src/analytics/` is a **read-only view over history**. The firewall invariant comes first because it shapes the whole module: [[concepts#Adherence|adherence]] scores, PRs, and chart aggregations **never feed progression** — `c1RM` moves only through user-confirmed proposals in [[applying-results]] or explicit manual edits. Analytics may reuse pure engine _math_ (`resolveRpeMatrix`, `impliedE1rm`, `isQualifyingSet`, `peakImpliedE1rm`, `bodyweightOffsetKg`) but never engine _state transitions_.
 
 ## Chart pipeline
 
@@ -23,23 +23,42 @@ flowchart LR
 ```
 
 - **Config** — `AnalyticsChartConfig` ([[data-model#Key types|data-model]]): a source (`global` | `muscle` | `exercise` | `measurement`), a metric (`workouts` | `sets` | `reps` | `volume` | `e1rm` | `value`), and a bucket (`session` | `week` | `month` | `mesocycle`). CRUD + drag-ordering in `src/db/analyticsCharts.ts`.
-- **Aggregation core** — `computeWorkoutSeries` (`src/analytics/compute.ts`), pure: buckets history, computes the metric per bucket, omits empty buckets (never zero-fills). e1RM buckets take the **max** qualifying [[concepts#Implied e1RM|implied e1RM]] — for bodyweight exercises each set is first lifted to total load with that **workout's** bodyweight (`pickBodyweightAt`, see [[bodyweight]]), so plotted e1RMs track true capacity. Muscle-scoped charts attribute work fractionally: `DIRECT_MULTIPLIER` (1.0) for primary muscles, `INDIRECT_MULTIPLIER` (0.5) for secondary — a charting attribution scheme, _not_ the fatigue tier ladder ([[fatigue-and-slots#Not to be confused with analytics multipliers|fatigue-and-slots]]). Measurement charts average entries per bucket (`computeMeasurementSeries`, `compute.ts`).
-- **Loader** — `buildChartSeries(config, timeframe)` (`src/analytics/service.ts`) is the only Dexie-touching analytics layer: applies the trailing-window timeframe, resolves the active plan's mesocycle for mesocycle bucketing (`activeMesocycleSpec`, `src/analytics/service.ts`), and dispatches to the pure core.
+- **Aggregation core** — `computeWorkoutSeries` (`src/analytics/compute.ts`), pure: buckets history, computes the metric per bucket, omits empty buckets (never zero-fills). e1RM buckets take the **max** qualifying [[concepts#Implied e1RM|implied e1RM]] via `resolveRpeMatrix(exercise.id)` — for bodyweight exercises each set is first lifted to total load with that **workout's** bodyweight (`pickBodyweightAt`, see [[bodyweight]]), so plotted e1RMs track true capacity. Muscle-scoped charts attribute work fractionally: `DIRECT_MULTIPLIER` (1.0) for primary muscles, `INDIRECT_MULTIPLIER` (0.5) for secondary. Measurement charts average entries per bucket (`computeMeasurementSeries`, `compute.ts`).
+- **Loader** — `buildChartSeries(config, timeframe)` (`src/analytics/service.ts`) is the only Dexie-touching analytics layer: applies the trailing-window timeframe, resolves the active plan's cycle for mesocycle bucketing via `activeMesocycleSpec` (supports both `block` plans using `mesocycle.length` and `dup` plans with `deloadEveryNWeeks > 0`), and dispatches to the pure core.
 - **Rendering** — `AnalyticsChart.vue` (tree-shaken Chart.js; stacked bars show direct solid / indirect translucent; tooltips get a "full math" breakdown from `presentation.ts`, rendering bodyweight best sets as `added + offset BW`). `AnalyticsPage.vue` hosts the chart list in a `liveQuery` so charts update as data changes, with a persisted global timeframe toggle.
 
 ## Workout summary, adherence and PRs
 
-Built by `buildWorkoutSummary` (`src/analytics/service.ts`) → `computeWorkoutSummary` (`src/analytics/summary.ts`), **before** the workout persists — ordering owned by [[workout-tracking#Finish ordering|workout-tracking]]. Rendered by `WorkoutSummarySheet.vue` (hero gauge, PR highlights, calibration list).
+Built by `buildWorkoutSummary` (`src/analytics/service.ts`) → `computeWorkoutSummary` (`src/analytics/summary.ts`), **before** the workout persists — ordering owned by [[workout-tracking#Finish & confirmation ordering|workout-tracking]]. Rendered by `WorkoutSummarySheet.vue` (`SummaryHero.vue`, `PrHighlights.vue`, and interactive `CalibrationSummary.vue`).
 
-**Adherence** — `computeAdherence` (internal, `summary.ts`) scores 0–100 with penalty weights from `ADHERENCE_WEIGHTS` (`summary.ts`): per-set deviations (RPE overshoot — undershoot is free —, rep deviation, weight deviation beyond the ±2.5 kg dead zone) averaged over judged sets, plus absolute counts for missing/trashed sets. Deviations reuse the `comparison.ts` helpers, so "on prescription" here means exactly what it means in evaluation ([[applying-results#Evaluation semantics|applying-results]]). The `SummaryHero` gauge colors green > 90, amber 75–89, red < 75, with a "Why not 100%?" deduction breakdown.
+### Simplified adherence
 
-**PRs** — `detectPrs` (internal, `summary.ts`): an e1RM PR when the session's `peakImpliedE1rm` beats the historical best (qualifying sets only), and a volume PR when session tonnage beats history. History deliberately excludes the current session. e1RM comparison happens in total-load space with **each session's own workout-time bodyweight**, so logging a new bodyweight never creates or destroys past PRs ([[bodyweight]]); the reported PR weight converts back to added weight.
+`computeAdherence(workout, plannedCounts)` (`src/analytics/summary.ts`) computes a clean prescribed-set completion ratio:
 
-**Calibrations** — the summary also lists the `CalibrationChange[]` returned by the fold (seed → "Calibrated", increment → "Progressed", recalibrate → "Recalibrated", armed reset → "Deload armed · next session −10%"), giving the user a faithful account of what [[applying-results]] just did.
+$$\text{score} = \text{round}\!\left(\frac{\min(\text{completedPrescribedSets},\ \text{totalPrescribedSets})}{\text{totalPrescribedSets}} \times 100\right)$$
+
+- Only prescribed sets count toward `totalPrescribedSets` (per exercise, capped at `min(logged, planned)` so extra sets on one exercise cannot compensate for skipped sets on another).
+- Skipping prescribed sets lowers the score proportionally.
+- Extra/unplanned sets neither penalize nor push the score above 100%.
+- Weight, rep, and RPE deviations do **not** affect adherence (all legacy penalty weights and the "Why not 100%?" breakdown UI were removed).
+- If a workout has `0` prescribed sets (e.g. an ad-hoc session), `computeAdherence` returns `null` and `SummaryHero.vue` omits the circular gauge.
+- Gauge color bands in `SummaryHero.vue`: green `≥ 90`, amber `75–89`, red `< 75`.
+
+### Personal records (PRs)
+
+`detectPrs` (internal, `src/analytics/summary.ts`):
+
+- **e1RM PR**: the session's `peakImpliedE1rm` (qualifying sets only) beats every prior session's best qualifying set. Comparison runs in **total-load space** with **each session's own workout-time bodyweight** (`pickBodyweightAt`), so logging a new bodyweight never creates or destroys past PRs ([[bodyweight]]); the reported PR weight converts back to added weight.
+- **Volume PR**: session tonnage (`sum(actualWeight × actualReps)`) beats every prior session for that exercise.
+- History deliberately excludes the current session (`workouts.filter(w => w.id !== workout.id)`).
+
+### Interactive c1RM proposals
+
+Alongside the read-only summary metrics, `WorkoutSummarySheet.vue` displays the `ProgressionProposal[]` returned by `evaluateWorkout` in `CalibrationSummary.vue`, where each exercise has an Accept/Skip toggle before committing — see [[applying-results]].
 
 ## History and routine stats
 
-- `groupByWeek` (`src/analytics/history.ts`) — week-of-month grouping for the history page (display-only).
+- `groupByWeek` (`src/analytics/history.ts`) — week-of-month grouping for `WorkoutHistoryPage.vue` (display-only).
 - `computeRoutineStats` (`src/analytics/routineStats.ts`) — per-routine this-week count and "last performed" label; drives the dashboard's weekly-target indicator.
 - `presentation.ts` — pure labels/titles/tooltip text; chart type selection (`chartTypeFor`: bar, stacked bar, or line).
 
@@ -49,14 +68,15 @@ Any chart exports to CSV (`AnalyticsChartCard.vue` → `buildChartCsv`, `src/ana
 
 ## Key functions
 
-| Function                      | File                            | Note                                       |
-| ----------------------------- | ------------------------------- | ------------------------------------------ |
-| `computeWorkoutSeries`        | `src/analytics/compute.ts`      | Pure bucket/metric aggregation             |
-| `computeMeasurementSeries`    | `src/analytics/compute.ts`      | Bucket-averaged measurements               |
-| `buildChartSeries`            | `src/analytics/service.ts`      | Dexie loader + timeframe window            |
-| `buildWorkoutSummary`         | `src/analytics/service.ts`      | Summary loader (excludes current session)  |
-| `computeWorkoutSummary`       | `src/analytics/summary.ts`      | Duration / sets / volume / adherence / PRs |
-| `computeAdherence` (internal) | `src/analytics/summary.ts`      | Weighted penalties, analytics-only         |
-| `detectPrs` (internal)        | `src/analytics/summary.ts`      | e1RM + volume PRs                          |
-| `buildChartCsv`               | `src/analytics/chartCsv.ts`     | Config + table + rebuild guide             |
-| `computeRoutineStats`         | `src/analytics/routineStats.ts` | Dashboard weekly stats                     |
+| Function                   | File                            | Note                                             |
+| -------------------------- | ------------------------------- | ------------------------------------------------ |
+| `computeWorkoutSeries`     | `src/analytics/compute.ts`      | Pure bucket/metric aggregation                   |
+| `computeMeasurementSeries` | `src/analytics/compute.ts`      | Bucket-averaged measurements                     |
+| `activeMesocycleSpec`      | `src/analytics/service.ts`      | Block or DUP-deload cycle spec for bucketing     |
+| `buildChartSeries`         | `src/analytics/service.ts`      | Dexie loader + timeframe window                  |
+| `buildWorkoutSummary`      | `src/analytics/service.ts`      | Summary loader (excludes current session)        |
+| `computeWorkoutSummary`    | `src/analytics/summary.ts`      | Duration / sets / volume / adherence / PRs       |
+| `computeAdherence`         | `src/analytics/summary.ts`      | Prescribed-set completion ratio (analytics-only) |
+| `detectPrs` (internal)     | `src/analytics/summary.ts`      | e1RM (total-load) + volume PRs                   |
+| `buildChartCsv`            | `src/analytics/chartCsv.ts`     | Config + table + rebuild guide                   |
+| `computeRoutineStats`      | `src/analytics/routineStats.ts` | Dashboard weekly stats                           |

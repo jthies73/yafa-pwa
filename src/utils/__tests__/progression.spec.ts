@@ -1,14 +1,7 @@
 import { describe, it, expect } from "vitest";
-import type { RoutineExerciseConfig, ProgressionParams } from "../../db/types";
+import type { RoutineExerciseConfig } from "../../db/types";
+import { defaultSlotConfig } from "../../config/progression";
 import { getConfigSetCount } from "../progression";
-
-const config = (
-  model: RoutineExerciseConfig["progressionModel"],
-  params: Partial<ProgressionParams>,
-): RoutineExerciseConfig => ({
-  progressionModel: model,
-  progressionParams: params as ProgressionParams,
-});
 
 describe("getConfigSetCount", () => {
   it("defaults to 3 without a config", () => {
@@ -17,18 +10,22 @@ describe("getConfigSetCount", () => {
 
   it("counts top set + back-offs for topset_backoff", () => {
     expect(
-      getConfigSetCount(config("topset_backoff", { backOffSets: 2 })),
+      getConfigSetCount(
+        defaultSlotConfig("topset_backoff", { backOffSets: 2 }),
+      ),
     ).toBe(3);
   });
 
-  it("backfills legacy configs via normalization (missing params → defaults)", () => {
-    // Legacy topset config without backOffSets → default 3 back-offs + top = 4,
-    // matching what the engine actually prescribes.
-    expect(getConfigSetCount(config("topset_backoff", {}))).toBe(4);
-    expect(getConfigSetCount(config("linear", {}))).toBe(3);
+  it("backfills missing optional fields via normalization", () => {
+    const partial = {
+      setStructure: "topset_backoff",
+    } as unknown as RoutineExerciseConfig;
+    expect(getConfigSetCount(partial)).toBe(4); // 1 top + default 3 back-offs
   });
 
-  it("saved targetSets wins over the default", () => {
-    expect(getConfigSetCount(config("double", { targetSets: 5 }))).toBe(5);
+  it("uses targetSets for straight sets", () => {
+    expect(
+      getConfigSetCount(defaultSlotConfig("straight", { targetSets: 5 })),
+    ).toBe(5);
   });
 });

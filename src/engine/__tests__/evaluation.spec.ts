@@ -1,268 +1,440 @@
 import { describe, it, expect } from "vitest";
 import type {
-  DoubleProgressionParams,
-  LinearProgressionParams,
-  ProgressionModelType,
+  Exercise,
+  Plan,
+  ProgressionState,
+  Routine,
   Set as LoggedSet,
-  TopSetProgressionParams,
+  Workout,
 } from "../../db/types";
-import type { ExercisePrescription, PrescribedSet } from "../prescription";
-import { evaluate, isDoubleCursorAdvancementEligible } from "../evaluation";
+import { defaultFocusProfile } from "../../config/periodization";
+import { defaultSlotConfig } from "../../config/progression";
+import { resolveRpeMatrix } from "../matrix";
+import { applyFocusProfile } from "../periodization";
+import { prescribeExercise } from "../prescription";
+import { evaluateSlot, evaluateWorkoutPure } from "../evaluation";
+import { initState } from "../state";
 
-let nextId = 0;
-const set = (overrides: Partial<LoggedSet> = {}): LoggedSet => ({
-  id: `set-${++nextId}`,
-  timestamp: ++nextId,
-  targetReps: 5,
-  actualReps: 5,
-  targetWeight: 100,
-  actualWeight: 100,
-  actualRpe: 8,
+const M = resolveRpeMatrix();
+
+let setSeq = 0;
+const makeSet = (
+  actualWeight: number,
+  actualReps: number,
+  actualRpe?: number,
+  overrides: Partial<LoggedSet> = {},
+): LoggedSet => ({
+  id: `s-${++setSeq}`,
+  timestamp: setSeq * 1000,
+  targetReps: actualReps,
+  actualReps,
+  targetWeight: actualWeight,
+  actualWeight,
+  actualRpe,
   failure: false,
   ...overrides,
 });
 
-const prescription = (
-  model: ProgressionModelType,
-  sets: PrescribedSet[],
-): ExercisePrescription => ({
-  exerciseId: "ex",
-  model,
-  sets,
-  c1rm: 126,
+const stateWith = (
+  exerciseId: string,
+  c1rm: number | null,
+  lastWorkoutId: string | null = null,
+): ProgressionState => ({
+  exerciseId,
+  c1rm,
+  lastWorkoutId,
+  updated_at: 0,
 });
 
-const straight = (
-  n: number,
-  weight = 100,
-  reps = 5,
-  rpe = 8,
-): PrescribedSet[] =>
-  Array.from({ length: n }, () => ({
-    reps,
-    rpe,
-    weight,
-    role: "straight" as const,
-  }));
-
-const LINEAR: LinearProgressionParams = {
-  targetSets: 3,
-  targetReps: 5,
-  targetRpe: 8,
-  rpeCeiling: 9,
-  weightIncrement: 2.5,
-  incrementUnit: "kg",
-  fatigueReduction: 0,
-  fatigueReductionUnit: "kg",
-};
-
-describe("evaluate — linear", () => {
-  const presc = prescription("linear", straight(3));
-
-  it("success: all sets hit reps & RPE at the prescribed weight", () => {
-    const sets = [set(), set(), set()];
-    expect(evaluate("linear", LINEAR, presc, sets)).toBe("success");
-  });
-
-  it("regression: worst set grinds over target RPE at the prescribed weight", () => {
-    const sets = [set(), set(), set({ actualReps: 5, actualRpe: 9.5 })];
-    expect(evaluate("linear", LINEAR, presc, sets)).toBe("regression");
-  });
-
-  it("hold: a set short of reps but RPE on target", () => {
-    const sets = [set(), set(), set({ actualReps: 4, actualRpe: 7.5 })];
-    expect(evaluate("linear", LINEAR, presc, sets)).toBe("hold");
-  });
-
-  it("tolerance: within ±2.5 kg counts as the prescribed weight, beyond does not", () => {
-    expect(
-      evaluate("linear", LINEAR, presc, [
-        set(),
-        set(),
-        set({ actualWeight: 102, actualRpe: 9.5 }),
-      ]),
-    ).toBe("regression");
-    // 3.5 kg off → not "at prescribed" → can't be the keyed regression → hold.
-    expect(
-      evaluate("linear", LINEAR, presc, [
-        set(),
-        set(),
-        set({ actualWeight: 96.5, actualRpe: 9.5 }),
-      ]),
-    ).toBe("hold");
-  });
-
-  it("a re-prescribed-down set does not mask a regression (evaluate vs original)", () => {
-    // Set 1 over the ceiling at the original 100; sets 2-3 re-prescribed to 90.
-    const sets = [
-      set({ actualWeight: 100, actualReps: 5, actualRpe: 9.5, timestamp: 1 }),
-      set({ actualWeight: 90, actualReps: 5, actualRpe: 8, timestamp: 2 }),
-      set({ actualWeight: 90, actualReps: 5, actualRpe: 8, timestamp: 3 }),
-    ];
-    expect(evaluate("linear", LINEAR, presc, sets)).toBe("regression");
-  });
-
-  it("missing RPE → never success, falls through to hold", () => {
-    const sets = [set({ actualRpe: undefined }), set(), set()];
-    expect(evaluate("linear", LINEAR, presc, sets)).toBe("hold");
-  });
-
-  it("fewer sets than prescribed → not a success", () => {
-    expect(evaluate("linear", LINEAR, presc, [set(), set()])).toBe("hold");
-  });
-
-  it("extra sets beyond the prescribed N are ignored", () => {
-    const sets = [set(), set(), set(), set({ actualRpe: 10, actualReps: 1 })];
-    expect(evaluate("linear", LINEAR, presc, sets)).toBe("success");
-  });
-});
-
-const DOUBLE: DoubleProgressionParams = {
-  targetSets: 3,
-  minReps: 6,
-  maxReps: 10,
-  targetRpe: 8,
-  rpeCeiling: 9,
-  weightIncrement: 2.5,
-  incrementUnit: "kg",
-  fatigueReduction: 0,
-  fatigueReductionUnit: "kg",
-};
-
-describe("evaluate — double", () => {
-  const presc = prescription("double", straight(3, 80, 10));
-
-  it("success: all sets at maxReps with worst RPE ≤ target", () => {
-    const sets = [
-      set({ actualWeight: 80, actualReps: 10, actualRpe: 7.5 }),
-      set({ actualWeight: 80, actualReps: 10, actualRpe: 8 }),
-      set({ actualWeight: 80, actualReps: 10, actualRpe: 8 }),
-    ];
-    expect(evaluate("double", DOUBLE, presc, sets)).toBe("success");
-  });
-
-  it("hold: at least one set below maxReps", () => {
-    const sets = [
-      set({ actualWeight: 80, actualReps: 10, actualRpe: 8 }),
-      set({ actualWeight: 80, actualReps: 8, actualRpe: 8 }),
-      set({ actualWeight: 80, actualReps: 8, actualRpe: 8 }),
-    ];
-    expect(evaluate("double", DOUBLE, presc, sets)).toBe("hold");
-  });
-
-  it("regression at minReps when grinding (RPE+1 > target)", () => {
-    const sets = [
-      set({ actualWeight: 80, actualReps: 6, actualRpe: 7.5 }),
-      set({ actualWeight: 80, actualReps: 6, actualRpe: 8 }),
-      set({ actualWeight: 80, actualReps: 6, actualRpe: 8 }),
-    ];
-    expect(evaluate("double", DOUBLE, presc, sets)).toBe("regression");
-  });
-
-  it("just under the regression boundary → hold", () => {
-    // worst RPE 6.5, +1 = 7.5, not > 8 → not a regression.
-    const sets = [
-      set({ actualWeight: 80, actualReps: 6, actualRpe: 6.5 }),
-      set({ actualWeight: 80, actualReps: 6, actualRpe: 6.5 }),
-      set({ actualWeight: 80, actualReps: 6, actualRpe: 6.5 }),
-    ];
-    expect(evaluate("double", DOUBLE, presc, sets)).toBe("hold");
-  });
-
-  it("tolerance: a grind within ±2.5 kg of prescribed regresses, beyond holds", () => {
-    const grindAt = (w: number) => [
-      set({ actualWeight: w, actualReps: 6, actualRpe: 8 }),
-      set({ actualWeight: w, actualReps: 6, actualRpe: 8 }),
-      set({ actualWeight: w, actualReps: 6, actualRpe: 8 }),
-    ];
-    expect(evaluate("double", DOUBLE, presc, grindAt(78))).toBe("regression");
-    // 4 kg off → not "at prescribed" → says nothing about the load → hold.
-    expect(evaluate("double", DOUBLE, presc, grindAt(76))).toBe("hold");
-  });
-
-  it("isDoubleCursorAdvancementEligible: requires meeting reps and target RPE", () => {
-    const p7 = prescription("double", straight(3, 80, 7));
-    const valid = [
-      set({ actualWeight: 80, actualReps: 7, actualRpe: 8 }),
-      set({ actualWeight: 80, actualReps: 7, actualRpe: 7.5 }),
-      set({ actualWeight: 80, actualReps: 7, actualRpe: 8 }),
-    ];
-    const rpeTooHigh = [
-      set({ actualWeight: 80, actualReps: 7, actualRpe: 8 }),
-      set({ actualWeight: 80, actualReps: 7, actualRpe: 9 }),
-      set({ actualWeight: 80, actualReps: 7, actualRpe: 8 }),
-    ];
-    const repsMissed = [
-      set({ actualWeight: 80, actualReps: 7, actualRpe: 8 }),
-      set({ actualWeight: 80, actualReps: 6, actualRpe: 8 }),
-      set({ actualWeight: 80, actualReps: 7, actualRpe: 8 }),
-    ];
-
-    expect(isDoubleCursorAdvancementEligible(DOUBLE, p7, valid)).toBe(true);
-    expect(isDoubleCursorAdvancementEligible(DOUBLE, p7, rpeTooHigh)).toBe(
-      false,
+describe("evaluateSlot", () => {
+  it("skips slots with drivesProgression === false", () => {
+    const cfg = applyFocusProfile(
+      defaultSlotConfig("straight", { drivesProgression: false }),
+      null,
     );
-    expect(isDoubleCursorAdvancementEligible(DOUBLE, p7, repsMissed)).toBe(
-      false,
+    const rx = prescribeExercise({
+      exerciseId: "curl",
+      config: cfg,
+      c1rm: null,
+      matrix: M,
+    });
+    expect(
+      evaluateSlot({
+        exerciseId: "curl",
+        exerciseName: "Curl",
+        config: cfg,
+        prescription: rx,
+        state: initState("curl", 0),
+        loggedSets: [makeSet(20, 10, 9)],
+        matrix: M,
+      }),
+    ).toBeNull();
+  });
+
+  it("proposes 'seed' (defaultAccepted: true) on cold start", () => {
+    const cfg = applyFocusProfile(defaultSlotConfig("straight"), null);
+    const rx = prescribeExercise({
+      exerciseId: "squat",
+      config: cfg,
+      c1rm: null,
+      matrix: M,
+    });
+    const proposal = evaluateSlot({
+      exerciseId: "squat",
+      exerciseName: "Squat",
+      config: cfg,
+      prescription: rx,
+      state: initState("squat", 0),
+      loggedSets: [makeSet(79, 5, 8)],
+      matrix: M,
+    });
+    expect(proposal).toMatchObject({
+      exerciseId: "squat",
+      reason: "seed",
+      currentC1rm: null,
+      delta: null,
+      defaultAccepted: true,
+    });
+    expect(proposal!.proposedC1rm).toBeCloseTo(100, 4);
+  });
+
+  it("proposes 'progress' (checked) when all straight sets hit target weight (±2.5kg), reps, and RPE", () => {
+    const cfg = applyFocusProfile(
+      defaultSlotConfig("straight", {
+        targetSets: 3,
+        targetReps: 5,
+        targetRpe: 8,
+        weightIncrement: 2.5,
+        incrementUnit: "kg",
+      }),
+      null,
+    );
+    const rx = prescribeExercise({
+      exerciseId: "squat",
+      config: cfg,
+      c1rm: 100, // prescribes 79 kg
+      matrix: M,
+    });
+    // Plate-rounded 80 kg is within ±2.5 kg of 79 kg
+    const proposal = evaluateSlot({
+      exerciseId: "squat",
+      exerciseName: "Squat",
+      config: cfg,
+      prescription: rx,
+      state: stateWith("squat", 100),
+      loggedSets: [makeSet(80, 5, 8), makeSet(80, 5, 8), makeSet(80, 5, 8)],
+      matrix: M,
+    });
+    expect(proposal).toEqual({
+      exerciseId: "squat",
+      exerciseName: "Squat",
+      reason: "progress",
+      currentC1rm: 100,
+      proposedC1rm: 102.5,
+      delta: 2.5,
+      defaultAccepted: true,
+    });
+  });
+
+  it("proposes 'reset_recommended' (unchecked by default) on missed reps or RPE overshoot at prescribed weight", () => {
+    const cfg = applyFocusProfile(
+      defaultSlotConfig("straight", {
+        targetSets: 3,
+        targetReps: 5,
+        targetRpe: 8,
+      }),
+      null,
+    );
+    const rx = prescribeExercise({
+      exerciseId: "squat",
+      config: cfg,
+      c1rm: 100, // prescribes 79 kg
+      matrix: M,
+    });
+
+    // Overshot RPE on set 3 (still within ±10% catch-up: 79/0.82 = 96.34 → -3.7%)
+    const overshoot = evaluateSlot({
+      exerciseId: "squat",
+      exerciseName: "Squat",
+      config: cfg,
+      prescription: rx,
+      state: stateWith("squat", 100),
+      loggedSets: [makeSet(79, 5, 8), makeSet(79, 5, 8), makeSet(79, 5, 9)],
+      matrix: M,
+    });
+    expect(overshoot).toEqual({
+      exerciseId: "squat",
+      exerciseName: "Squat",
+      reason: "reset_recommended",
+      currentC1rm: 100,
+      proposedC1rm: 90,
+      delta: -10,
+      defaultAccepted: false,
+    });
+
+    // Missed reps (4 reps @ RPE 8, 79/0.82 = 96.34 → within ±10%)
+    const missedReps = evaluateSlot({
+      exerciseId: "squat",
+      exerciseName: "Squat",
+      config: cfg,
+      prescription: rx,
+      state: stateWith("squat", 100),
+      loggedSets: [makeSet(79, 5, 8), makeSet(79, 5, 8), makeSet(79, 4, 8)],
+      matrix: M,
+    });
+    expect(missedReps?.reason).toBe("reset_recommended");
+    expect(missedReps?.defaultAccepted).toBe(false);
+  });
+
+  it("returns null (hold) on missing RPE or off-prescription weight", () => {
+    const cfg = applyFocusProfile(
+      defaultSlotConfig("straight", {
+        targetSets: 2,
+        targetReps: 5,
+        targetRpe: 8,
+      }),
+      null,
+    );
+    const rx = prescribeExercise({
+      exerciseId: "squat",
+      config: cfg,
+      c1rm: 100, // 79 kg
+      matrix: M,
+    });
+
+    // Missing RPE
+    expect(
+      evaluateSlot({
+        exerciseId: "squat",
+        exerciseName: "Squat",
+        config: cfg,
+        prescription: rx,
+        state: stateWith("squat", 100),
+        loggedSets: [makeSet(79, 5, undefined), makeSet(79, 5, undefined)],
+        matrix: M,
+      }),
+    ).toBeNull();
+
+    // Off-prescription weight (75 kg is 4 kg off 79 kg, outside ±2.5 kg, inside ±10%)
+    expect(
+      evaluateSlot({
+        exerciseId: "squat",
+        exerciseName: "Squat",
+        config: cfg,
+        prescription: rx,
+        state: stateWith("squat", 100),
+        loggedSets: [makeSet(75, 5, 8), makeSet(75, 5, 8)],
+        matrix: M,
+      }),
+    ).toBeNull();
+  });
+
+  it("judges topset_backoff solely on the top set (back-offs never block or trigger resets)", () => {
+    const cfg = applyFocusProfile(
+      defaultSlotConfig("topset_backoff", {
+        targetReps: 5,
+        targetRpe: 8,
+        backOffSets: 2,
+        backOffReps: 5,
+        percentageDrop: 10,
+        weightIncrement: 2.5,
+      }),
+      null,
+    );
+    const rx = prescribeExercise({
+      exerciseId: "deadlift",
+      config: cfg,
+      c1rm: 100, // top 79 kg
+      matrix: M,
+    });
+
+    // Top set succeeded; back-off sets missed reps / ground to RPE 10 → still progress!
+    const proposal = evaluateSlot({
+      exerciseId: "deadlift",
+      exerciseName: "Deadlift",
+      config: cfg,
+      prescription: rx,
+      state: stateWith("deadlift", 100),
+      loggedSets: [makeSet(79, 5, 8), makeSet(71, 3, 10), makeSet(71, 2, 10)],
+      matrix: M,
+    });
+    expect(proposal?.reason).toBe("progress");
+    expect(proposal?.proposedC1rm).toBe(102.5);
+  });
+
+  it("proposes 'recalibrate' (checked) when corroborated e1RM diverges past ±10%", () => {
+    const cfg = applyFocusProfile(
+      defaultSlotConfig("straight", {
+        targetSets: 2,
+        targetReps: 5,
+        targetRpe: 8,
+      }),
+      null,
+    );
+    const rx = prescribeExercise({
+      exerciseId: "bench",
+      config: cfg,
+      c1rm: 100,
+      matrix: M,
+    });
+    // Two sets at 95 kg × 5 @ 8 → implied e1RM ≈ 120.25 (+20.25% > +10%)
+    const proposal = evaluateSlot({
+      exerciseId: "bench",
+      exerciseName: "Bench",
+      config: cfg,
+      prescription: rx,
+      state: stateWith("bench", 100),
+      loggedSets: [makeSet(95, 5, 8), makeSet(95, 5, 8)],
+      matrix: M,
+    });
+    expect(proposal?.reason).toBe("recalibrate");
+    expect(proposal?.defaultAccepted).toBe(true);
+    expect(proposal!.proposedC1rm).toBeCloseTo(
+      100 + 0.7 * (95 / 0.79 - 100),
+      4,
     );
   });
 
-  it("cold start (no prescribed weight) → never a regression", () => {
-    const cold = prescription("double", [
-      { reps: 10, rpe: 8, weight: null, role: "straight" },
-      { reps: 10, rpe: 8, weight: null, role: "straight" },
-      { reps: 10, rpe: 8, weight: null, role: "straight" },
-    ]);
-    const sets = [
-      set({ actualWeight: 80, actualReps: 6, actualRpe: 9 }),
-      set({ actualWeight: 80, actualReps: 6, actualRpe: 9 }),
-      set({ actualWeight: 80, actualReps: 6, actualRpe: 9 }),
-    ];
-    expect(evaluate("double", DOUBLE, cold, sets)).toBe("hold");
+  it("suppresses progress and reset_recommended on deload weeks, allowing only seed or >±10% recalibrate", () => {
+    const cfg = applyFocusProfile(
+      defaultSlotConfig("straight", {
+        targetSets: 4,
+        targetReps: 5,
+        targetRpe: 8,
+        periodized: true,
+      }),
+      defaultFocusProfile("deload"), // 2 sets × 5 @ RPE 6.5
+    );
+    const rx = prescribeExercise({
+      exerciseId: "squat",
+      config: cfg,
+      c1rm: 100, // 74 kg
+      matrix: M,
+    });
+
+    // Normal deload completion → no proposal
+    expect(
+      evaluateSlot({
+        exerciseId: "squat",
+        exerciseName: "Squat",
+        config: cfg,
+        prescription: rx,
+        state: stateWith("squat", 100),
+        loggedSets: [makeSet(74, 5, 6.5), makeSet(74, 5, 6.5)],
+        matrix: M,
+      }),
+    ).toBeNull();
+
+    // Deload missed reps → still no reset proposal
+    expect(
+      evaluateSlot({
+        exerciseId: "squat",
+        exerciseName: "Squat",
+        config: cfg,
+        prescription: rx,
+        state: stateWith("squat", 100),
+        loggedSets: [makeSet(74, 3, 7.5), makeSet(74, 3, 7.5)],
+        matrix: M,
+      }),
+    ).toBeNull();
+
+    // Massive >±10% qualifying lift during deload → recalibrate IS allowed
+    const huge = evaluateSlot({
+      exerciseId: "squat",
+      exerciseName: "Squat",
+      config: cfg,
+      prescription: rx,
+      state: stateWith("squat", 100),
+      loggedSets: [makeSet(100, 5, 8.5), makeSet(100, 5, 8.5)],
+      matrix: M,
+    });
+    expect(huge?.reason).toBe("recalibrate");
   });
 });
 
-const TOPSET: TopSetProgressionParams = {
-  topSetTargetReps: 5,
-  topSetTargetRpe: 8,
-  rpeCeiling: 9,
-  backOffSets: 2,
-  backOffRpe: 7,
-  percentageDrop: 10,
-  weightIncrement: 2.5,
-  incrementUnit: "kg",
-  fatigueReduction: 0,
-  fatigueReductionUnit: "kg",
-};
+describe("evaluateWorkoutPure (multi-slot precedence & idempotency)", () => {
+  const bench: Exercise = {
+    id: "bench",
+    name: "Bench Press",
+    primaryMuscleGroups: ["Chest"],
+    bodyweightFactor: 0,
+    created_at: 0,
+  };
+  const routine: Routine = {
+    id: "r1",
+    name: "Push",
+    exercises: [
+      {
+        exerciseId: "bench",
+        config: defaultSlotConfig("straight", {
+          targetSets: 1,
+          targetReps: 5,
+          targetRpe: 8,
+          drivesProgression: true,
+        }),
+      },
+      {
+        exerciseId: "bench",
+        config: defaultSlotConfig("straight", {
+          targetSets: 1,
+          targetReps: 8,
+          targetRpe: 8,
+          drivesProgression: true,
+        }),
+      },
+    ],
+    created_at: 0,
+  };
+  const plan: Plan = {
+    id: "p1",
+    name: "Plain",
+    routineIds: ["r1"],
+    active: true,
+    created_at: 0,
+    periodizationMode: "none",
+    deloadEveryNWeeks: null,
+  };
 
-describe("evaluate — top set", () => {
-  const presc = prescription("topset_backoff", [
-    { reps: 5, rpe: 8, weight: 100, role: "top" },
-    { reps: 8, rpe: 7, weight: 90, role: "backoff" },
-    { reps: 8, rpe: 7, weight: 90, role: "backoff" },
-  ]);
+  it("merges duplicate drivesProgression slots by precedence (progress > reset_recommended)", () => {
+    const workout: Workout = {
+      id: "w1",
+      routineId: "r1",
+      startTime: 1000,
+      exercises: [
+        // Slot 1 (5@8 → 79kg): regressed (missed reps)
+        { exerciseId: "bench", sets: [makeSet(79, 4, 8.5)] },
+        // Slot 2 (8@8 → 70kg): succeeded!
+        { exerciseId: "bench", sets: [makeSet(70, 8, 8)] },
+      ],
+    };
 
-  it("success: top set hits reps & RPE (back-offs ignored)", () => {
-    const sets = [
-      set({ timestamp: 1, actualWeight: 100, actualReps: 5, actualRpe: 8 }),
-      set({ timestamp: 2, actualWeight: 90, actualReps: 8, actualRpe: 9.5 }),
-      set({ timestamp: 3, actualWeight: 90, actualReps: 8, actualRpe: 9.5 }),
-    ];
-    expect(evaluate("topset_backoff", TOPSET, presc, sets)).toBe("success");
+    const proposals = evaluateWorkoutPure({
+      workout,
+      routine,
+      plan,
+      exercises: new Map([["bench", bench]]),
+      states: new Map([["bench", stateWith("bench", 100)]]),
+      bodyweightKg: undefined,
+    });
+    expect(proposals).toHaveLength(1);
+    expect(proposals[0].reason).toBe("progress");
   });
 
-  it("regression: top set grinds over target RPE at the prescribed weight", () => {
-    const sets = [
-      set({ timestamp: 1, actualWeight: 100, actualReps: 4, actualRpe: 9.5 }),
-      set({ timestamp: 2, actualWeight: 90, actualReps: 8, actualRpe: 8 }),
-    ];
-    expect(evaluate("topset_backoff", TOPSET, presc, sets)).toBe("regression");
-  });
-});
-
-describe("evaluate — none", () => {
-  it("always holds", () => {
-    const presc = prescription("none", straight(3));
-    expect(evaluate("none", LINEAR, presc, [set(), set(), set()])).toBe("hold");
+  it("skips exercises already committed for this workoutId (idempotency)", () => {
+    const workout: Workout = {
+      id: "w1",
+      routineId: "r1",
+      startTime: 1000,
+      exercises: [{ exerciseId: "bench", sets: [makeSet(79, 5, 8)] }],
+    };
+    const proposals = evaluateWorkoutPure({
+      workout,
+      routine,
+      plan,
+      exercises: new Map([["bench", bench]]),
+      states: new Map([["bench", stateWith("bench", 100, "w1")]]),
+      bodyweightKg: undefined,
+    });
+    expect(proposals).toEqual([]);
   });
 });

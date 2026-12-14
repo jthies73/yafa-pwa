@@ -3,13 +3,6 @@ import type { RpeMatrix } from "../db/types";
 
 const props = defineProps<{
   modelValue: RpeMatrix;
-  editable?: boolean;
-  /** Reference matrix; cells deviating from it get a highlighted tint. */
-  baseline?: RpeMatrix;
-}>();
-
-const emit = defineEmits<{
-  (e: "cell-edit", reps: number, rpe: number, value: number): void;
 }>();
 
 const RPE_COLS = [10, 9.5, 9, 8.5, 8, 7.5, 7, 6.5, 6];
@@ -17,15 +10,6 @@ const REP_ROWS = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
 
 const pct = (v: number | undefined) =>
   v == null ? "" : String(Math.round(v * 1000) / 10);
-
-// Below 0.05% the displayed (0.1%-rounded) value is identical — not a deviation.
-const deviates = (reps: number, rpe: number) => {
-  if (!props.baseline) return false;
-  const value = props.modelValue[reps]?.[rpe];
-  const base = props.baseline[reps]?.[rpe];
-  if (value == null || base == null) return value !== base;
-  return Math.abs(value - base) > 0.0005;
-};
 
 const tint = (reps: number, rpe: number) => {
   const v = props.modelValue[reps]?.[rpe];
@@ -49,18 +33,7 @@ const tint = (reps: number, rpe: number) => {
     b = Math.round(185 + t * (11 - 185));
   }
 
-  const alpha = deviates(reps, rpe) ? 0.37 : 0.25;
-  return `background-color: rgba(${r}, ${g}, ${b}, ${alpha})`;
-};
-
-// Committed on change (blur/Enter), not per keystroke — intermediate typing
-// states must never reach the parent, which may smooth neighbors on each edit.
-const onCellChange = (reps: number, rpe: number, raw: string) => {
-  const n = parseFloat(raw);
-  // Accept fractional percentages, clamped to [0, 100] and rounded to the 0.1%
-  // resolution the table displays (pct()), so what you type is what redisplays.
-  const clamped = Number.isNaN(n) ? 0 : Math.max(0, Math.min(100, n));
-  emit("cell-edit", reps, rpe, Math.round(clamped * 10) / 1000);
+  return `background-color: rgba(${r}, ${g}, ${b}, 0.25)`;
 };
 </script>
 
@@ -109,25 +82,7 @@ const onCellChange = (reps: number, rpe: number, raw: string) => {
               class="h-8 p-0"
               :style="tint(reps, rpe)"
             >
-              <input
-                v-if="editable"
-                v-numpad="'decimal'"
-                type="number"
-                min="0"
-                max="100"
-                step="0.1"
-                :value="pct(modelValue[reps]?.[rpe])"
-                class="h-full w-full bg-transparent text-center text-text-h-light dark:text-text-h-dark caret-accent focus:bg-accent/10 focus:outline-none"
-                @change="
-                  onCellChange(
-                    reps,
-                    rpe,
-                    ($event.target as HTMLInputElement).value,
-                  )
-                "
-              />
               <span
-                v-else
                 class="flex h-full w-full items-center justify-center text-text-light dark:text-text-dark"
               >
                 {{ pct(modelValue[reps]?.[rpe]) || "—" }}
@@ -139,27 +94,3 @@ const onCellChange = (reps: number, rpe: number, raw: string) => {
     </div>
   </div>
 </template>
-
-<style scoped>
-/*
- * box-shadow instead of border-right: sticky cells' borders render under
- * adjacent non-sticky cells. box-shadow paints in the element's own stacking
- * context and stays visible at all scroll positions.
- */
-.axis {
-  box-shadow: 1px 0 0 0 var(--color-border-light);
-}
-:global(.dark) .axis {
-  box-shadow: 1px 0 0 0 var(--color-border-dark);
-}
-
-input[type="number"]::-webkit-outer-spin-button,
-input[type="number"]::-webkit-inner-spin-button {
-  -webkit-appearance: none;
-  margin: 0;
-}
-input[type="number"] {
-  -moz-appearance: textfield;
-  appearance: textfield;
-}
-</style>

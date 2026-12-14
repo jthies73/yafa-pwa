@@ -132,8 +132,15 @@ let pendingDelete: (() => void) | null = null;
 
 const requestDeleteSet = (cardIndex: number, setIndex: number) => {
   const card = cards.value[cardIndex];
+  const role = card.sets[setIndex]?.target?.role;
+  const label =
+    role === "top"
+      ? "the top set"
+      : role === "backoff"
+        ? "this back-off set"
+        : `set ${setIndex + 1}`;
   confirmTitle.value = "Delete set?";
-  confirmMessage.value = `Remove set ${setIndex + 1} from ${exerciseName(card.exerciseId)}?`;
+  confirmMessage.value = `Remove ${label} from ${exerciseName(card.exerciseId)}?`;
   pendingDelete = () => deleteSet(card, setIndex);
   confirmOpen.value = true;
 };

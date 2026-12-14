@@ -1,114 +1,105 @@
 ---
-title: Progression Models
+title: Set Structures & Slot Configuration
 aliases:
   [
-    Progression Schemes,
-    Linear Progression,
-    Double Progression,
+    Progression Models,
+    Set Structures,
+    SetStructure,
+    RoutineExerciseConfig,
+    Straight Sets,
     Top Set Back-off,
-    ProgressionParams,
   ]
 tags: [yafa/planning, yafa/engine]
 area: planning
 order: 2
-updated: 2026-07-09
+updated: 2026-12-14
 ---
 
-# Progression Models
+# Set Structures & Slot Configuration
 
-Each exercise slot is assigned one of four progression models that dictates how its sets are built at prescription time and how its [[concepts#c1RM|c1RM]] adapts afterwards. The models' _narrative_ descriptions live in the [README](../../README.md); this doc covers the parameter shapes, defaults, and exactly which function implements which rule.
+The reworked engine replaces the legacy multi-model taxonomy (`linear`, `double`, `topset_backoff`, `none`) with **one unified progression loop** and **two set structures** (`straight` and `topset_backoff`), configured via a single flat `RoutineExerciseConfig` on each routine slot. There are no competing state machines (`doubleRepCursor`, `regressionStreak`, `resetPending`) and no separate `rpeCeiling` knob — a single `targetRpe` both prescribes the load and judges the session.
 
-## Model taxonomy
+> User-facing overview: [README — Set Structures & Unified Progression](../../README.md)
+
+## Flat slot configuration (`RoutineExerciseConfig`)
+
+Declared in `src/db/types.ts`:
 
 ```mermaid
 classDiagram
-    class ProgressionParams {
-        <<union>>
+    class RoutineExerciseConfig {
+        setStructure: "straight" | "topset_backoff"
+        targetSets: number
+        targetReps: number
+        targetRpe: number
+        backOffSets?: number
+        backOffReps?: number
+        percentageDrop?: number
+        weightIncrement: number
+        incrementUnit: "kg" | "percent"
+        drivesProgression: boolean
+        periodized: boolean
     }
-    class LinearProgressionParams {
-        targetSets
-        targetReps
-        targetRpe
-        rpeCeiling
-        weightIncrement + incrementUnit
-        fatigueReduction + fatigueReductionUnit
-    }
-    class DoubleProgressionParams {
-        targetSets
-        minReps / maxReps
-        targetRpe
-        rpeCeiling
-        weightIncrement + incrementUnit
-        fatigueReduction + fatigueReductionUnit
-    }
-    class TopSetProgressionParams {
-        topSetTargetReps
-        topSetTargetRpe
-        rpeCeiling
-        backOffSets / backOffRpe
-        percentageDrop
-        weightIncrement + incrementUnit
-        fatigueReduction + fatigueReductionUnit
-    }
-    class NoneProgressionParams {
-        targetSets
-        targetReps
-        targetRpe
-        fatigueReduction + fatigueReductionUnit
-    }
-    ProgressionParams <|-- LinearProgressionParams
-    ProgressionParams <|-- DoubleProgressionParams
-    ProgressionParams <|-- TopSetProgressionParams
-    ProgressionParams <|-- NoneProgressionParams
 ```
 
-The `ProgressionParams` union, its four members, and `ProgressionModelType` all live in `src/db/types.ts`.
-
-Two RPE knobs with distinct jobs ([[concepts#Target vs Ceiling|Target vs Ceiling]]): `targetRpe` is what the load aims for _and_ what outcomes are judged against; `rpeCeiling` only caps the load calculation. `none` has no `rpeCeiling` — it never prescribes above its own target. `weightIncrement` is what's added to c1RM on success (flat kg, or percent of current c1RM — percent gains compound), **never a direct load delta**. The fatigue fields cap the same-session reduction ([[fatigue-and-slots]]).
+| Field               | Type                             | Default                            | Purpose                                                                                      |
+| ------------------- | -------------------------------- | ---------------------------------- | -------------------------------------------------------------------------------------------- |
+| `setStructure`      | `"straight" \| "topset_backoff"` | `"straight"`                       | Determines how sets are prescribed and evaluated.                                            |
+| `targetSets`        | `number`                         | `3`                                | Working sets (used by `straight`).                                                           |
+| `targetReps`        | `number`                         | `8` (`5` for new `topset_backoff`) | Target reps per set (`straight`) or top-set target reps (`topset_backoff`).                  |
+| `targetRpe`         | `number`                         | `8`                                | Single effort knob: prescribes the load via the RPE matrix AND judges outcome on evaluation. |
+| `backOffSets`       | `number` _(topset only)_         | `3`                                | Number of back-off sets after the top set.                                                   |
+| `backOffReps`       | `number` _(topset only)_         | _(defaults to `targetReps`)_       | Explicit target reps for back-off sets (never matrix-derived).                               |
+| `percentageDrop`    | `number` _(topset only)_         | `10`                               | Percentage drop from the **actual logged top-set total load** (e.g. `10` = −10%).            |
+| `weightIncrement`   | `number`                         | `2.5`                              | `c1RM` bump proposed on a successful session (never a direct bar-load delta).                |
+| `incrementUnit`     | `"kg" \| "percent"`              | `"kg"`                             | Flat kg addition or compounding % of current `c1RM`.                                         |
+| `drivesProgression` | `boolean`                        | `true`                             | Whether this slot proposes `c1RM` updates on workout finish.                                 |
+| `periodized`        | `boolean`                        | `true` _(when plan is periodized)_ | Whether active plan periodization overrides this slot's reps, RPE, and deload volume.        |
 
 ## Defaults and normalization
 
-`DEFAULT_PROGRESSION_PARAMS` (`src/config/progression.ts`) is the single source of per-model defaults (linear 3×5 @ RPE 8, ceiling 9, +2.5 kg; double 3 sets × 6–10 @ 8; top set 3 reps @ 8 with 3 back-offs @ 7 at −10%; none 3×8 @ 8; all with 10% fatigue reduction).
+`src/config/progression.ts` is the single source of truth for slot defaults and read-time backfill:
 
-`normalizeProgressionParams(model, saved?)` (`src/config/progression.ts`) merges defaults with the saved config — saved non-`undefined` values win, explicit `undefined` never clobbers a default. Because configs are **embedded** in routine documents, required fields added later (`targetRpe`, `rpeCeiling`, `incrementUnit`, fatigue fields) are backfilled at _every read boundary_: the config sheet on load, the preview, and the engine service. The v10 schema migration stamped the fatigue fields onto stored records as the structural counterpart ([[data-model#Stores and schema versions|data-model]]).
+- `DEFAULT_SLOT_CONFIG`: `straight`, 3 × 8 @ RPE 8, +2.5 kg, `drivesProgression: true`, `periodized: true`.
+- `DEFAULT_TOPSET_EXTRAS`: `backOffSets: 3`, `percentageDrop: 10`.
+- `defaultSlotConfig(setStructure, overrides?)`: builds a fresh config when adding a slot or switching structures (`topset_backoff` starts at 5 reps top set + 3×5 back-offs at −10%).
+- `normalizeSlotConfig(saved?)`: fills any missing keys from defaults at every read boundary (config sheet, preview, `applyFocusProfile`, `getConfigSetCount`). Saved values always win; explicit `undefined` never clobbers a default. For `topset_backoff`, missing `backOffReps` defaults to `targetReps`.
 
-## Per-model behavior matrix
+Legacy pre-v13 configs (`progressionModel` / `progressionParams` / `lockedFields`) are migrated into this flat shape by `migrateSlotConfig` (`src/db/migrations.ts`) during both the Dexie v13 upgrade and backup import normalization ([[data-model]], [[backup-restore]]).
 
-Cross-referencing what each model does at each pipeline stage — mechanics live in the linked docs:
+## Set structure behavior matrix
 
-| Model            | Set shape at prescription (`buildSets` (internal), `src/engine/prescription.ts`)                                                                                                                                                            | Success / regression rule (`evaluate`, `src/engine/evaluation.ts`)                                                                                        | On success (`applyIncrement`, `src/engine/state.ts`) | Extra state                                                                                                |
-| ---------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
-| `linear`         | `targetSets` straight sets at (targetReps, targetRpe)                                                                                                                                                                                       | Success: **every** set ≥ targetReps at ≤ targetRpe at prescribed weight. Regression: worst set grinding (≤ targetReps at prescribed weight, RPE > target) | c1RM += increment                                    | —                                                                                                          |
-| `double`         | Weight fixed at `load(maxReps, targetRpe)` so it holds constant across the rep cycle; displayed reps = cursor                                                                                                                               | Success: every set reaches maxReps, worst RPE ≤ target. Regression: worst set bottomed at ≤ minReps while grinding (`rpe + 1 > targetRpe`)                | c1RM += increment; cursor back to minReps            | `doubleRepCursor` walks minReps → maxReps on holds                                                         |
-| `topset_backoff` | 1 top set + `backOffSets` back-offs at `topWeight × (1 − percentageDrop/100)`; **back-off reps are derived, not configured** — `solveReps` (`src/engine/calculator.ts`) finds the rep count landing on `backOffRpe` at the dropped %-of-1RM | Only the **top set** judges: success = reps ≥ target at RPE ≤ target (no weight clause); regression = top set grinding at prescribed weight               | c1RM += increment                                    | Back-offs never drive progression but still feed the [[concepts#RPE matrix correction\|matrix correction]] |
-| `none`           | Straight sets at target; no ceiling cap                                                                                                                                                                                                     | Always **hold** — no auto-progression                                                                                                                     | —                                                    | —                                                                                                          |
+| Structure        | Prescription (`prescribeExercise`, `src/engine/prescription.ts`)                                                                                                                   | In-session live behavior (`useWorkoutTracker.ts`)                                                                                                                                           | Post-workout evaluation (`evaluateSlot`, `src/engine/evaluation.ts`)                                                                                                                                                                            |
+| ---------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `straight`       | `targetSets` rows at `(effectiveReps, effectiveRpe)` with `weight = roundToLoadable(weightFromE1rm(c1rm, reps, rpe) − bwOffset)`                                                   | Cold-start governor auto-fills remaining empty rows from Set 1; [[concepts#Green dot\|green-dot]] represcription surfaces on ±2.5 kg drift                                                  | **Success**: all prescribed sets at prescribed weight (±2.5 kg), `actualReps ≥ targetReps`, `actualRpe ≤ targetRpe` → `progress`. **Regression**: worst set missed reps or overshot RPE at prescribed weight → `reset_recommended` (unchecked). |
+| `topset_backoff` | Row 1 (`role: "top"`): `effectiveReps @ effectiveRpe` from `c1RM`. Rows 2..N (`role: "backoff"`): explicit `backOffReps`, `rpe: null`, **provisional** weight at `−percentageDrop` | Completing or editing the top set immediately recalculates all incomplete back-off rows from the **actual logged top-set total load** (`syncBackoffsFromTopSet`); no green dot on back-offs | Only the **top set** judges success/regression using the same weight/reps/RPE criteria; back-off sets never block progression or trigger resets.                                                                                                |
 
-Cross-cutting evaluation rules (worst-set decides, missing RPE → hold) are owned by [[applying-results#Evaluation semantics|applying-results]]. Set building details by [[prescription-pipeline#Per-exercise prescription|prescription-pipeline]].
+Both structures share the same cold-start seeding (`seed`) and >±10% divergence catch-up (`recalibrate`) rules — see [[applying-results]].
 
-## Lockable fields
+## Slot toggles
 
-`LOCKABLE_FIELDS` (`src/config/periodization.ts`) defines, per model, exactly which params periodization may touch — and therefore which get a `LockToggle` in the config sheet:
+### `drivesProgression`
 
-| Model             | Lockable (= periodizable)                                                |
-| ----------------- | ------------------------------------------------------------------------ |
-| `linear` / `none` | `targetSets`, `targetReps`, `targetRpe`                                  |
-| `double`          | `targetSets`, `targetRpe` (the rep range is engine-owned via the cursor) |
-| `topset_backoff`  | `topSetTargetReps`, `topSetTargetRpe`                                    |
+Replaces the legacy `none` progression model cleanly:
 
-`rpeCeiling` and the increment fields are deliberately **never lockable** — they're guardrails and progression tuning, not periodized targets. This file is shared by the UI and the engine so they can't disagree about what a lock protects. How locks are honored: [[mesocycles#Application pipeline|mesocycles]].
+- **`true`** (default): post-workout evaluation examines this slot and may propose a `c1RM` update (`seed`, `recalibrate`, `progress`, or `reset_recommended`).
+- **`false`**: the slot still **reads** `c1RM` to prescribe weights (if seeded) and logs sets normally for volume, adherence, and PRs, but `evaluateSlot` / `evaluateWorkoutPure` skips it completely — it never generates a `c1RM` proposal.
 
-## Tuning constants
+### `periodized`
 
-All in `src/engine/constants.ts`, cited by name: `DEFAULT_TARGET_RPE` (8), `DEFAULT_RPE_CEILING` (9). The outcome/reset numbers (`REGRESSION_RESET_TRIGGER`, `RESET_DROP`, `PRESCRIBED_WEIGHT_TOLERANCE_KG`) are documented with their mechanics in [[applying-results]].
+Replaces per-field `lockedFields` and `LockToggle.vue` with one clear opt-in switch:
+
+- **`true`**: active plan periodization (Block week or DUP routine Focus Profile, plus deload weeks) overrides `targetReps`, `targetRpe`, and deload volume (`setMultiplier`). For `topset_backoff`, `backOffReps` tracks `targetReps` when equal/unset, or stays independent when configured to a custom rep count.
+- **`false`**: plan periodization — **including deload weeks** — leaves the slot strictly untouched (`isDeload: false`). See [[mesocycles#Applying a Focus Profile to a slot|mesocycles]].
 
 ## Key functions
 
-| Function                     | File                          | Note                                         |
-| ---------------------------- | ----------------------------- | -------------------------------------------- |
-| `normalizeProgressionParams` | `src/config/progression.ts`   | Read-time backfill                           |
-| `DEFAULT_PROGRESSION_PARAMS` | `src/config/progression.ts`   | Single source of defaults                    |
-| `buildSets` (internal)       | `src/engine/prescription.ts`  | Per-model set shapes                         |
-| `evaluate`                   | `src/engine/evaluation.ts`    | Per-model outcome dispatch (`:86/:120/:155`) |
-| `applyIncrement`             | `src/engine/state.ts`         | kg-flat vs. compounding percent              |
-| `advanceDoubleCursor`        | `src/engine/state.ts`         | Double's rep cursor                          |
-| `LOCKABLE_FIELDS`            | `src/config/periodization.ts` | Lock/periodization contract                  |
+| Function              | File                         | Note                                                           |
+| --------------------- | ---------------------------- | -------------------------------------------------------------- |
+| `DEFAULT_SLOT_CONFIG` | `src/config/progression.ts`  | Single source of slot defaults                                 |
+| `defaultSlotConfig`   | `src/config/progression.ts`  | Fresh config builder for straight / top-set                    |
+| `normalizeSlotConfig` | `src/config/progression.ts`  | Read-time backfill                                             |
+| `getConfigSetCount`   | `src/utils/progression.ts`   | Planned set count fallback (`1 + backOffSets` or `targetSets`) |
+| `prescribeExercise`   | `src/engine/prescription.ts` | Renders straight or top-set/back-off sets                      |
+| `evaluateSlot`        | `src/engine/evaluation.ts`   | Unified per-slot proposal evaluation                           |
+| `applyIncrement`      | `src/engine/state.ts`        | Flat kg or compounding % `c1RM` increment                      |

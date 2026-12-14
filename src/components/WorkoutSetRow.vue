@@ -11,12 +11,23 @@ import { useWeightUnit } from "../composables/useWeightUnit";
 
 const props = defineProps<{
   index: number;
+  /** Optional display label for the index badge (e.g. "T", "B1"); defaults to index. */
+  indexLabel?: string;
   state: "finished" | "current" | "upcoming";
   /** Engine prescription backing this row — shown as placeholder targets. */
   target?: PrescribedSet;
   /** A re-prescription is available — surfaces a clickable green dot on the index. */
   hasProposal?: boolean;
 }>();
+
+const badgeLabel = computed(() => props.indexLabel ?? String(props.index));
+const isTopSet = computed(() => props.target?.role === "top");
+const isProvisionalBackoff = computed(
+  () =>
+    props.target?.role === "backoff" &&
+    props.target?.provisional === true &&
+    props.state !== "finished",
+);
 
 const { display: displayWeight } = useWeightUnit();
 
@@ -167,20 +178,32 @@ async function onWeightKeydown(e: KeyboardEvent) {
       v-if="hasProposal"
       ref="indexEl"
       type="button"
-      class="relative w-5 shrink-0 text-center text-xs font-mono font-bold text-text-h-light dark:text-text-h-dark cursor-pointer"
+      class="relative w-6 shrink-0 text-center text-xs font-mono font-bold text-text-h-light dark:text-text-h-dark cursor-pointer"
       title="Suggested adjustment"
       @click="openProposal"
     >
-      {{ index }}
+      {{ badgeLabel }}
       <span
         class="absolute -right-0.5 -top-0.5 h-1.5 w-1.5 rounded-full bg-green-500"
       />
     </button>
     <span
       v-else
-      class="w-5 shrink-0 text-center text-xs font-mono font-bold text-text-light dark:text-text-dark opacity-50"
+      class="w-6 shrink-0 text-center text-xs font-mono font-bold"
+      :class="
+        isTopSet
+          ? 'text-accent'
+          : 'text-text-light dark:text-text-dark opacity-50'
+      "
+      :title="
+        isTopSet
+          ? 'Top set'
+          : target?.role === 'backoff'
+            ? 'Back-off set'
+            : undefined
+      "
     >
-      {{ index }}
+      {{ badgeLabel }}
     </span>
 
     <!-- Reps -->
@@ -205,22 +228,40 @@ async function onWeightKeydown(e: KeyboardEvent) {
     >
 
     <!-- Weight -->
-    <input
-      ref="weightInput"
-      v-model="weightBuffer"
-      v-numpad="'decimal'"
-      type="text"
-      :placeholder="weightPlaceholder"
-      class="min-w-0 flex-1 bg-surface-light dark:bg-surface-dark border rounded-lg px-2.5 py-2 text-sm font-mono text-center text-text-h-light dark:text-text-h-dark placeholder-text-light/40 dark:placeholder-text-dark/40 focus:outline-none focus:ring-2 transition-colors duration-150"
-      :class="
-        weightError
-          ? 'border-red-500 dark:border-red-400 focus:border-red-500 focus:ring-red-500/20'
-          : 'border-border-light dark:border-border-dark focus:border-accent/50 focus:ring-accent/40'
-      "
-      @focus="onWeightFocus"
-      @keydown="onWeightKeydown"
-      @blur="commitWeight"
-    />
+    <div class="relative min-w-0 flex-1">
+      <span
+        v-if="isProvisionalBackoff && weightBuffer !== ''"
+        class="pointer-events-none absolute left-2 top-1/2 -translate-y-1/2 font-mono text-xs text-text-light/45 dark:text-text-dark/45"
+        aria-hidden="true"
+        >~</span
+      >
+      <input
+        ref="weightInput"
+        v-model="weightBuffer"
+        v-numpad="'decimal'"
+        type="text"
+        :placeholder="weightPlaceholder"
+        :title="
+          isProvisionalBackoff
+            ? 'Provisional — recalculates from your logged top set'
+            : undefined
+        "
+        class="w-full bg-surface-light dark:bg-surface-dark border rounded-lg px-2.5 py-2 text-sm font-mono text-center placeholder-text-light/40 dark:placeholder-text-dark/40 focus:outline-none focus:ring-2 transition-colors duration-150"
+        :class="[
+          weightError
+            ? 'border-red-500 dark:border-red-400 focus:border-red-500 focus:ring-red-500/20'
+            : isProvisionalBackoff
+              ? 'border-dashed border-border-light dark:border-border-dark focus:border-accent/50 focus:ring-accent/40'
+              : 'border-border-light dark:border-border-dark focus:border-accent/50 focus:ring-accent/40',
+          isProvisionalBackoff
+            ? 'italic text-text-light/70 dark:text-text-dark/70'
+            : 'text-text-h-light dark:text-text-h-dark',
+        ]"
+        @focus="onWeightFocus"
+        @keydown="onWeightKeydown"
+        @blur="commitWeight"
+      />
+    </div>
 
     <span class="text-xs text-text-light dark:text-text-dark opacity-30"
       >@</span

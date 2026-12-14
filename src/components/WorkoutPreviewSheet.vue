@@ -1,7 +1,9 @@
 <script setup lang="ts">
 import { ref, watch, computed } from "vue";
-import type { ProgressionModelType } from "../db/types";
-import { FOCUS_META } from "../config/periodization";
+import { useRouter } from "vue-router";
+import type { PeriodizationMode, SetStructure } from "../db/types";
+import { resetExerciseC1rm, setExerciseC1rm } from "../db/repository";
+import { FOCUS_META, formatFocusProfile } from "../config/periodization";
 import type { PrescribedSet } from "../engine/prescription";
 import {
   previewWorkout,
@@ -9,10 +11,11 @@ import {
   type WorkoutPreview,
 } from "../engine/service";
 import AppBottomSheet from "./AppBottomSheet.vue";
-import ModifierArrow from "./ModifierArrow.vue";
+import ExerciseC1rmCard from "./ExerciseC1rmCard.vue";
 import InfoIcon from "./InfoIcon.vue";
 import { useWeightUnit } from "../composables/useWeightUnit";
 
+const router = useRouter();
 const { label: weightUnit, format: fmtWeight } = useWeightUnit();
 
 const props = defineProps<{
@@ -27,20 +30,27 @@ const emit = defineEmits<{
 
 const preview = ref<WorkoutPreview | null>(null);
 const loading = ref(false);
+// Index of the exercise card whose inline c1RM editor is currently expanded.
+const editingC1rmIndex = ref<number | null>(null);
 
-// Re-assemble the preview every time the sheet opens so it always reflects the
-// latest engine state (e.g. right after another workout was finished).
-watch(
-  [open, () => props.routineId],
-  async ([isOpen, id]) => {
-    if (!isOpen || !id) return;
+async function loadPreview(id: string, showSkeleton: boolean) {
+  if (showSkeleton) {
     loading.value = true;
     preview.value = null;
-    try {
-      preview.value = await previewWorkout(id);
-    } finally {
-      loading.value = false;
-    }
+  }
+  try {
+    preview.value = await previewWorkout(id);
+  } finally {
+    if (showSkeleton) loading.value = false;
+  }
+}
+
+watch(
+  [open, () => props.routineId],
+  ([isOpen, id]) => {
+    editingC1rmIndex.value = null;
+    if (!isOpen || !id) return;
+    void loadPreview(id, true);
   },
   { immediate: true },
 );
@@ -49,13 +59,36 @@ const start = () => {
   if (props.routineId) emit("start", props.routineId);
 };
 
+const openExerciseDetail = (exerciseId: string) => {
+  open.value = false;
+  router.push({ name: "exercise-details", params: { id: exerciseId } });
+};
+
+const toggleC1rmEditor = (index: number) => {
+  editingC1rmIndex.value = editingC1rmIndex.value === index ? null : index;
+};
+
+const handleSetC1rm = async (exerciseId: string, next: number | null) => {
+  await setExerciseC1rm(exerciseId, next);
+  if (props.routineId) await loadPreview(props.routineId, false);
+};
+
+const handleResetC1rm = async (exerciseId: string) => {
+  await resetExerciseC1rm(exerciseId);
+  if (props.routineId) await loadPreview(props.routineId, false);
+};
+
 // ── Formatting ────────────────────────────────────────────────────────────────
 
-const MODEL_LABELS: Record<ProgressionModelType, string> = {
-  linear: "Linear",
-  double: "Double",
+const STRUCTURE_LABELS: Record<SetStructure, string> = {
+  straight: "Straight",
   topset_backoff: "Top Set",
+};
+
+const MODE_LABELS: Record<PeriodizationMode, string> = {
   none: "None",
+  block: "Block",
+  dup: "DUP",
 };
 
 const ROLE_LABELS: Record<PrescribedSet["role"], string> = {
@@ -69,7 +102,6 @@ interface SetGroup {
   set: PrescribedSet;
 }
 
-/** Collapse consecutive identical prescribed sets into "n × reps" groups. */
 const groupSets = (sets: PrescribedSet[]): SetGroup[] => {
   const groups: SetGroup[] = [];
   for (const set of sets) {
@@ -79,7 +111,8 @@ const groupSets = (sets: PrescribedSet[]): SetGroup[] => {
       last.set.role === set.role &&
       last.set.reps === set.reps &&
       last.set.rpe === set.rpe &&
-      last.set.weight === set.weight
+      last.set.weight === set.weight &&
+      last.set.provisional === set.provisional
     ) {
       last.count += 1;
     } else {
@@ -89,61 +122,54 @@ const groupSets = (sets: PrescribedSet[]): SetGroup[] => {
   return groups;
 };
 
+const isProvisionalGroup = (g: SetGroup): boolean =>
+  g.set.role === "backoff" && g.set.provisional === true;
+
 const groupLine = (g: SetGroup): string => {
   const parts = [`${g.count} × ${g.set.reps}`];
   if (g.set.rpe != null) parts.push(`@ RPE ${g.set.rpe}`);
-  parts.push(
-    g.set.weight != null
-      ? `| ${fmtWeight(g.set.weight)}`
-      : `| — ${weightUnit.value}`,
-  );
+  if (isProvisionalGroup(g)) {
+    parts.push(
+      g.set.weight != null ? `| ~${fmtWeight(g.set.weight)}` : "| from top set",
+    );
+  } else {
+    parts.push(
+      g.set.weight != null
+        ? `| ${fmtWeight(g.set.weight)}`
+        : `| — ${weightUnit.value}`,
+    );
+  }
   return parts.join(" ");
 };
 
-const FIELD_LABELS: Record<string, string> = {
-  targetSets: "Sets",
-  targetReps: "Reps",
-  targetRpe: "RPE",
-  rpeCeiling: "RPE cap",
-  topSetTargetReps: "Reps",
-  topSetTargetRpe: "RPE",
-  backOffSets: "Back-offs",
-  backOffRpe: "Back-off RPE",
-};
+const hasProvisionalBackoff = (e: ExercisePreview): boolean =>
+  e.prescription.sets.some((s) => s.role === "backoff" && s.provisional);
 
-const lockedLine = (e: ExercisePreview): string =>
-  (e.config?.lockedFields ?? []).map((f) => FIELD_LABELS[f] ?? f).join(", ");
-
-// The c1RM is the planning scalar every prescribed weight derives from,
-// so it is the honest "calculation input" to show here. The observed e1RM (the
-// rolling diagnostic) is intentionally not shown: when it drifts from the
-// c1RM, that divergence is surfaced and actioned in the post-workout
-// recalibration prompt instead.
 const c1rmLine = (e: ExercisePreview): string =>
   e.c1rm !== null ? fmtWeight(e.c1rm) : "Not calibrated";
-interface ArrowConfig {
-  direction: "up" | "down";
-  count: number;
-}
 
-const volumeArrow = computed<ArrowConfig | null>(() => {
-  const focus = preview.value?.mesocycle?.focus;
-  if (!focus) return null;
-  if (focus === "hypertrophy") return { direction: "up", count: 1 };
-  if (focus === "strength") return { direction: "down", count: 1 };
-  if (focus === "peaking") return { direction: "down", count: 1 };
-  if (focus === "deload") return { direction: "down", count: 2 };
-  return null;
+const periodizationCycleLabel = computed<string | null>(() => {
+  const p = preview.value?.periodization;
+  if (!p) return null;
+  const parts: string[] = [MODE_LABELS[p.mode]];
+  if (
+    p.mode === "dup" &&
+    !p.isDeload &&
+    p.rotationIndex != null &&
+    p.rotationCount != null &&
+    p.rotationCount > 1
+  ) {
+    parts.push(`Session ${p.rotationIndex + 1} of ${p.rotationCount}`);
+  }
+  if (p.weekIndex != null && p.weekCount != null) {
+    parts.push(`Week ${p.weekIndex + 1} of ${p.weekCount}`);
+  }
+  return parts.join(" · ");
 });
 
-const intensityArrow = computed<ArrowConfig | null>(() => {
-  const focus = preview.value?.mesocycle?.focus;
-  if (!focus) return null;
-  if (focus === "hypertrophy") return { direction: "down", count: 1 };
-  if (focus === "strength") return { direction: "up", count: 1 };
-  if (focus === "peaking") return { direction: "up", count: 2 };
-  if (focus === "deload") return { direction: "down", count: 2 };
-  return null;
+const focusProfileSummary = computed<string | null>(() => {
+  const profile = preview.value?.periodization?.profile;
+  return profile ? formatFocusProfile(profile) : null;
 });
 </script>
 
@@ -172,51 +198,44 @@ const intensityArrow = computed<ArrowConfig | null>(() => {
       </div>
 
       <template v-else-if="preview">
-        <!-- Mesocycle position -->
+        <!-- Active Focus Profile -->
         <div
-          v-if="preview.mesocycle"
+          v-if="preview.periodization"
           class="rounded-xl border p-4 flex flex-col gap-2.5"
           :style="{
-            borderColor: `color-mix(in srgb, ${FOCUS_META[preview.mesocycle.focus].colorVar} 25%, transparent)`,
-            backgroundColor: `color-mix(in srgb, ${FOCUS_META[preview.mesocycle.focus].colorVar} 5%, transparent)`,
+            borderColor: `color-mix(in srgb, ${FOCUS_META[preview.periodization.focus].colorVar} 25%, transparent)`,
+            backgroundColor: `color-mix(in srgb, ${FOCUS_META[preview.periodization.focus].colorVar} 5%, transparent)`,
           }"
         >
           <div class="flex items-center justify-between gap-3">
             <span
               class="px-2.5 py-1 rounded-md text-xs font-bold uppercase tracking-wider"
               :style="{
-                color: FOCUS_META[preview.mesocycle.focus].colorVar,
-                backgroundColor: `color-mix(in srgb, ${FOCUS_META[preview.mesocycle.focus].colorVar} 15%, transparent)`,
+                color: FOCUS_META[preview.periodization.focus].colorVar,
+                backgroundColor: `color-mix(in srgb, ${FOCUS_META[preview.periodization.focus].colorVar} 15%, transparent)`,
               }"
             >
-              {{ FOCUS_META[preview.mesocycle.focus].label }}
+              {{ FOCUS_META[preview.periodization.focus].label }}
             </span>
             <span
+              v-if="periodizationCycleLabel"
               class="text-xs font-bold text-text-h-light dark:text-text-h-dark"
             >
-              Week {{ preview.mesocycle.weekIndex + 1 }} of
-              {{ preview.mesocycle.weekCount }}
+              {{ periodizationCycleLabel }}
             </span>
           </div>
-          <div class="flex items-center justify-between gap-3 text-xs">
-            <span class="text-text-light dark:text-text-dark opacity-60"
-              >Volume</span
+          <div
+            v-if="focusProfileSummary"
+            class="flex items-center justify-between gap-3 text-xs"
+          >
+            <span class="text-text-light dark:text-text-dark opacity-60">
+              Focus profile
+            </span>
+            <span
+              class="font-mono font-semibold text-text-h-light dark:text-text-h-dark"
             >
-            <ModifierArrow
-              v-if="volumeArrow"
-              :direction="volumeArrow.direction"
-              :count="volumeArrow.count"
-            />
-          </div>
-          <div class="flex items-center justify-between gap-3 text-xs">
-            <span class="text-text-light dark:text-text-dark opacity-60"
-              >Intensity</span
-            >
-            <ModifierArrow
-              v-if="intensityArrow"
-              :direction="intensityArrow.direction"
-              :count="intensityArrow.count"
-            />
+              {{ focusProfileSummary }}
+            </span>
           </div>
           <div class="flex items-center justify-between gap-3 text-xs">
             <span class="text-text-light dark:text-text-dark opacity-60">
@@ -225,9 +244,16 @@ const intensityArrow = computed<ArrowConfig | null>(() => {
             <span
               class="font-mono font-semibold text-text-h-light dark:text-text-h-dark"
             >
-              {{ preview.mesocycle.workoutsThisWeek }}
+              {{ preview.periodization.workoutsThisWeek }}
             </span>
           </div>
+          <p
+            v-if="preview.periodization.isDeload"
+            class="text-[11px] leading-relaxed text-text-light dark:text-text-dark opacity-65 pt-0.5"
+          >
+            Deload week — reduced intensity &amp; volume on periodized
+            exercises; progression increments paused.
+          </p>
         </div>
         <p
           v-else
@@ -236,28 +262,54 @@ const intensityArrow = computed<ArrowConfig | null>(() => {
           No periodization configured — base exercise targets apply.
         </p>
 
-        <!-- Per-exercise calculation breakdown -->
+        <!-- Per-exercise breakdown -->
         <div
           v-for="(e, i) in preview.exercises"
           :key="`${e.exerciseId}-${i}`"
           class="rounded-xl border border-border-light dark:border-border-dark bg-surface-light dark:bg-surface-dark p-4 flex flex-col gap-2.5"
         >
-          <div class="flex items-center justify-between gap-3">
-            <span
-              class="min-w-0 flex-1 font-bold text-sm text-text-h-light dark:text-text-h-dark truncate"
+          <div class="flex items-center justify-between gap-2">
+            <button
+              type="button"
+              class="min-w-0 flex-1 inline-flex items-center gap-1 text-left font-bold text-sm text-text-h-light dark:text-text-h-dark hover:text-accent cursor-pointer transition-colors duration-150"
+              title="Open exercise details"
+              @click="openExerciseDetail(e.exerciseId)"
             >
-              {{ e.name }}
-            </span>
-            <span
-              v-if="e.config"
-              class="shrink-0 px-2 py-0.5 rounded-md bg-black/5 dark:bg-white/5 text-xs font-bold text-text-light dark:text-text-dark"
-            >
-              {{ MODEL_LABELS[e.config.progressionModel] }}
-            </span>
+              <span class="truncate">{{ e.name }}</span>
+              <svg
+                xmlns="http://www.w3.org/2000/svg"
+                width="14"
+                height="14"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="2.5"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                class="shrink-0 opacity-40"
+                aria-hidden="true"
+              >
+                <polyline points="9 18 15 12 9 6" />
+              </svg>
+            </button>
+            <div class="flex items-center gap-1.5 shrink-0">
+              <span
+                v-if="preview.periodization && !e.effectiveConfig.periodized"
+                class="px-2 py-0.5 rounded-md border border-border-light dark:border-border-dark text-[11px] font-semibold text-text-light dark:text-text-dark opacity-65"
+                title="Does not follow plan periodization"
+              >
+                Fixed
+              </span>
+              <span
+                class="px-2 py-0.5 rounded-md bg-black/5 dark:bg-white/5 text-xs font-bold text-text-light dark:text-text-dark"
+              >
+                {{ STRUCTURE_LABELS[e.effectiveConfig.setStructure] }}
+              </span>
+            </div>
           </div>
 
           <!-- Resulting prescription -->
-          <div v-if="e.prescription" class="flex flex-col gap-1">
+          <div class="flex flex-col gap-1">
             <div
               v-for="(g, gi) in groupSets(e.prescription.sets)"
               :key="gi"
@@ -269,73 +321,76 @@ const intensityArrow = computed<ArrowConfig | null>(() => {
                 {{ ROLE_LABELS[g.set.role] }}
               </span>
               <span
-                class="font-mono text-sm font-semibold text-text-h-light dark:text-text-h-dark"
+                class="font-mono text-sm font-semibold"
+                :class="
+                  isProvisionalGroup(g)
+                    ? 'italic text-text-light/70 dark:text-text-dark/70'
+                    : 'text-text-h-light dark:text-text-h-dark'
+                "
+                :title="
+                  isProvisionalGroup(g)
+                    ? 'Provisional — recalculates from your logged top set'
+                    : undefined
+                "
               >
                 {{ groupLine(g) }}
               </span>
             </div>
           </div>
+
           <p
-            v-else
-            class="text-xs italic text-text-light dark:text-text-dark opacity-50"
+            v-if="hasProvisionalBackoff(e)"
+            class="text-[11px] text-text-light dark:text-text-dark opacity-50"
           >
-            No progression config — tracker rows start empty.
+            {{
+              e.c1rm != null
+                ? "Back-off weights (~) recalculate live from your logged top set."
+                : "Back-off weights calculate live once you log your top set."
+            }}
           </p>
 
-          <!-- Calculation inputs -->
+          <!-- Calculation inputs & manual c1RM control -->
           <div
-            v-if="e.config"
-            class="border-t border-border-light dark:border-border-dark pt-2 flex flex-col gap-1 text-xs"
+            class="border-t border-border-light dark:border-border-dark pt-2 flex flex-col gap-1.5 text-xs"
           >
             <div class="flex items-center justify-between gap-3">
-              <span class="flex items-center gap-1.5"
-                ><span class="text-text-light dark:text-text-dark opacity-60"
-                  >c1RM</span
-                ><InfoIcon topic="c1rm"
-              /></span>
-              <span
-                class="font-mono text-text-h-light dark:text-text-h-dark flex items-center gap-1.5"
-              >
-                <!-- Pending reset: struck-out original → the post-reset anchor -->
-                <template v-if="e.preResetC1rm != null && e.c1rm != null">
-                  <span
-                    class="text-text-light dark:text-text-dark opacity-50 line-through"
-                  >
-                    {{ fmtWeight(e.preResetC1rm) }}
-                  </span>
-                  <span class="opacity-40">→</span>
-                </template>
-                <!-- The anchor: struck out too when fatigue reduces it further below,
-                     staying amber when a reset is what produced it -->
-                <span
-                  :class="
-                    e.preResetC1rm != null && e.c1rm != null
-                      ? e.prescription?.fatigueReduction
-                        ? 'text-amber-500 line-through'
-                        : 'font-bold text-amber-500'
-                      : e.prescription?.fatigueReduction
-                        ? 'text-text-light dark:text-text-dark opacity-50 line-through'
-                        : ''
-                  "
-                >
+              <span class="flex items-center gap-1.5">
+                <span class="text-text-light dark:text-text-dark opacity-60">
+                  c1RM
+                </span>
+                <InfoIcon topic="c1rm" />
+              </span>
+              <div class="flex items-center gap-2">
+                <span class="font-mono text-text-h-light dark:text-text-h-dark">
                   {{ c1rmLine(e) }}
                 </span>
-                <!-- Session fatigue: the effective anchor sets are actually prescribed from -->
-                <template
-                  v-if="e.prescription?.fatigueReduction && e.c1rm != null"
+                <button
+                  type="button"
+                  class="rounded-md border border-border-light dark:border-border-dark px-2 py-0.5 text-[11px] font-bold text-text-light dark:text-text-dark hover:border-accent/50 hover:text-accent cursor-pointer transition-colors duration-150"
+                  @click="toggleC1rmEditor(i)"
                 >
-                  <span class="opacity-40">→</span>
-                  <span class="font-bold text-sky-500">
-                    {{ fmtWeight(e.c1rm - e.prescription.fatigueReduction) }}
-                  </span>
-                  <InfoIcon topic="previewFatigue" />
-                </template>
-              </span>
+                  {{
+                    editingC1rmIndex === i
+                      ? "Done"
+                      : e.c1rm != null
+                        ? "Edit"
+                        : "Set"
+                  }}
+                </button>
+              </div>
             </div>
-            <!-- Total-load anchor: the bodyweight share folded into the c1RM;
-                 prescribed weights show only the added weight on top of it.
-                 Only a positive share is meaningful to show — a corrupt import
-                 can carry a negative bodyweightFactor. -->
+
+            <ExerciseC1rmCard
+              v-if="editingC1rmIndex === i"
+              class="mt-1"
+              :exercise-name="e.name"
+              :c1rm="e.c1rm"
+              :bodyweight-factor="e.bodyweightFactor"
+              :current-bodyweight-kg="preview.bodyweightKg"
+              @set="handleSetC1rm(e.exerciseId, $event)"
+              @reset="handleResetC1rm(e.exerciseId)"
+            />
+
             <div
               v-if="e.bodyweightOffsetKg > 0"
               class="flex items-center justify-between gap-3"
@@ -347,38 +402,8 @@ const intensityArrow = computed<ArrowConfig | null>(() => {
                 {{ fmtWeight(e.bodyweightOffsetKg) }}
               </span>
             </div>
-            <div
-              v-if="
-                e.config.progressionModel !== 'none' && e.failureStreak >= 1
-              "
-              class="flex items-center justify-between gap-3"
-            >
-              <span class="flex items-center gap-1.5"
-                ><span class="text-text-light dark:text-text-dark opacity-60"
-                  >Regression streak</span
-                ><InfoIcon topic="regressionStreak"
-              /></span>
-              <span
-                class="font-mono text-text-h-light dark:text-text-h-dark"
-                :class="e.failureStreak >= 3 ? 'text-amber-500 font-bold' : ''"
-              >
-                {{ e.failureStreak }}/3
-              </span>
-            </div>
-            <div
-              v-if="lockedLine(e)"
-              class="flex items-center justify-between gap-3"
-            >
-              <span class="text-text-light dark:text-text-dark opacity-60"
-                >Locked fields</span
-              >
-              <span class="font-mono text-text-h-light dark:text-text-h-dark">
-                {{ lockedLine(e) }}
-              </span>
-            </div>
           </div>
 
-          <!-- No bodyweight logged yet: this exercise's bodyweight share is 0 -->
           <p
             v-if="e.bodyweightMissing"
             class="text-xs text-text-light dark:text-text-dark opacity-50"
@@ -388,7 +413,6 @@ const intensityArrow = computed<ArrowConfig | null>(() => {
           </p>
         </div>
       </template>
-      <!-- Bottom padding -->
       <div class="h-2"></div>
     </div>
 

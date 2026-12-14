@@ -1,11 +1,13 @@
 import { ref, watch, onScopeDispose } from "vue";
 import { getConfigSetCount } from "../utils/progression";
 import type { Set as LoggedSet, WorkoutExercise } from "../db/types";
-import type { PrescribedSet } from "../engine/prescription";
-import { DEFAULT_RPE_MATRIX } from "../db/rpeMatrix";
+import {
+  deriveBackoffWeightFromFraction,
+  type PrescribedSet,
+} from "../engine/prescription";
 import { proposeSetAdjustment, type SetAdjustment } from "../engine/adjustment";
 import { bodyweightOffsetKg } from "../engine/bodyweight";
-import { roundToLoadable } from "../engine/matrix";
+import { resolveRpeMatrix } from "../engine/matrix";
 import { useActiveWorkout, takePendingRestore } from "./useActiveWorkout";
 import { writeWorkoutSnapshot } from "./workoutPersistence";
 
@@ -138,6 +140,91 @@ export function projectCards(cards: ExerciseCard[]): {
   return { exercises, completed, pending };
 }
 
+/**
+ * Recalculate all still-incomplete back-off rows on a top-set + back-off card
+ * from the top set's actual logged weight (in total-load space):
+ *   roundToLoadable((actualTopWeight + offsetKg) × backoffFraction − offsetKg)
+ *
+ * • When the top set is completed with a positive total load, every incomplete
+ *   back-off row updates to the derived weight and clears `provisional`.
+ * • When the top set is un-completed, incomplete back-off rows revert to
+ *   `provisional: true` using the prescribed top-set weight (or empty on cold
+ *   start).
+ * • Already-completed back-off rows are never overwritten.
+ */
+export function syncBackoffsFromTopSet(card: ExerciseCard, offsetKg = 0): void {
+  const top = card.sets.find((s) => s.target?.role === "top");
+  if (!top) return;
+
+  if (isDone(top)) {
+    const actualTop = parseFloat(top.weight);
+    if (!Number.isFinite(actualTop) || actualTop + offsetKg <= 0) return;
+
+    for (const s of card.sets) {
+      if (
+        s === top ||
+        isDone(s) ||
+        s.target?.role !== "backoff" ||
+        s.target.backoffFraction == null
+      ) {
+        continue;
+      }
+      const derived = deriveBackoffWeightFromFraction(
+        actualTop,
+        s.target.backoffFraction,
+        offsetKg,
+      );
+      if (derived + offsetKg <= 0) continue;
+      const nextWeight = String(derived);
+      if (
+        s.target.weight !== derived ||
+        s.target.provisional !== false ||
+        s.weight !== nextWeight
+      ) {
+        s.target = { ...s.target, weight: derived, provisional: false };
+        s.weight = nextWeight;
+      }
+    }
+    return;
+  }
+
+  // Top set is not completed: restore incomplete back-off rows to provisional
+  // (derived from the prescribed top-set weight, or empty on cold start).
+  const prescribedTop = top.target?.weight ?? null;
+  for (const s of card.sets) {
+    if (
+      s === top ||
+      isDone(s) ||
+      s.target?.role !== "backoff" ||
+      s.target.backoffFraction == null
+    ) {
+      continue;
+    }
+    const provisionalWeight =
+      prescribedTop != null && prescribedTop + offsetKg > 0
+        ? deriveBackoffWeightFromFraction(
+            prescribedTop,
+            s.target.backoffFraction,
+            offsetKg,
+          )
+        : null;
+    const nextWeight =
+      provisionalWeight != null ? String(provisionalWeight) : "";
+    if (
+      s.target.weight !== provisionalWeight ||
+      s.target.provisional !== true ||
+      s.weight !== nextWeight
+    ) {
+      s.target = {
+        ...s.target,
+        weight: provisionalWeight,
+        provisional: true,
+      };
+      s.weight = nextWeight;
+    }
+  }
+}
+
 export function useWorkoutTracker() {
   const {
     activeWorkout,
@@ -179,8 +266,8 @@ export function useWorkoutTracker() {
     addedNames.value = {};
     cards.value = activeWorkout.value.exercises.map((we, i) => {
       // Slot-aligned: exercises[] mirrors the routine's slots, as do the
-      // prescriptions — duplicate slots may carry different (fatigue-adjusted)
-      // loads, so never look this up by exerciseId.
+      // prescriptions — duplicate slots may carry distinct configs/targets, so
+      // never look this up by exerciseId.
       const prescription = prescriptions.value[i];
       return {
         id: crypto.randomUUID(),
@@ -220,6 +307,41 @@ export function useWorkoutTracker() {
   }
 
   watch(cards, project, { deep: true });
+
+  // Live top-set → back-off derivation when a completed top set is edited in
+  // place (e.g. changing its weight and blurring without pressing Enter) or
+  // cleared. Keyed by card.id + top.id so rebuilds, restores, and card reorders
+  // never overwrite existing rows.
+  watch(
+    () =>
+      cards.value.map((card) => {
+        const top = card.sets.find((s) => s.target?.role === "top");
+        return top
+          ? {
+              key: `${card.id}|${top.id}`,
+              done: isDone(top),
+              weight: top.weight,
+            }
+          : null;
+      }),
+    (next, prev) => {
+      if (!prev) return;
+      const prevByKey = new Map(
+        prev.filter((p) => p !== null).map((p) => [p.key, p]),
+      );
+      next.forEach((cur, i) => {
+        if (!cur) return;
+        const before = prevByKey.get(cur.key);
+        if (!before) return;
+        const doneChanged = cur.done !== before.done;
+        const weightChangedWhileDone = cur.done && cur.weight !== before.weight;
+        if (doneChanged || weightChangedWhileDone) {
+          const card = cards.value[i];
+          if (card) syncBackoffsFromTopSet(card, offsetFor(card));
+        }
+      });
+    },
+  );
 
   // ── Persist the running session ─────────────────────────────────────────────
   // Debounced snapshot of the whole live session to localStorage so it survives
@@ -349,6 +471,7 @@ export function useWorkoutTracker() {
     const set = card.sets[i];
     set.done = true;
     set.completedAt ??= Date.now();
+    syncBackoffsFromTopSet(card, offsetFor(card));
     fillColdStartFromGovernor(card);
   };
 
@@ -356,18 +479,18 @@ export function useWorkoutTracker() {
     const set = card.sets[i];
     set.done = !set.done;
     set.completedAt = set.done ? (set.completedAt ?? Date.now()) : null;
+    syncBackoffsFromTopSet(card, offsetFor(card));
     if (set.done) fillColdStartFromGovernor(card);
   };
 
   /**
-   * Cold-start governor fill: a first-ever exercise prescribes every set with a
-   * null weight (free entry). Once the FIRST set is logged it GOVERNS — its
-   * demonstrated e1RM populates the remaining still-empty sets so the lifter isn't
-   * guessing a weight on every set. Idempotent and non-destructive: only fills
-   * pending sets that still have no prescribed weight, so it never clobbers a set
-   * the lifter already filled or edited, and is a no-op on a normal (anchored)
-   * prescription. Established-target divergence stays a user-confirmed green-dot
-   * proposal (applyProposal) — only the truly empty cold-start sets auto-fill.
+   * Cold-start governor fill (straight sets): a first-ever exercise prescribes
+   * every set with a null weight (free entry). Once the FIRST set is logged it
+   * GOVERNS — its demonstrated e1RM populates the remaining still-empty sets so
+   * the lifter isn't guessing a weight on every set. Idempotent and
+   * non-destructive: only fills pending straight sets that still have no
+   * prescribed weight. Cold-start top-set → back-off fills are handled by
+   * syncBackoffsFromTopSet above.
    */
   function fillColdStartFromGovernor(card: ExerciseCard): void {
     const gov = card.sets[0];
@@ -379,23 +502,15 @@ export function useWorkoutTracker() {
     // Weight gates test the TOTAL load — a 0-added bodyweight set still governs.
     if (!(gReps >= 1) || !(gWeight + offset > 0) || isNaN(gRpe)) return;
 
-    const matrix =
-      exercisesMap.value[card.exerciseId]?.rpeMatrix ?? DEFAULT_RPE_MATRIX;
+    const matrix = resolveRpeMatrix(card.exerciseId);
     for (let j = 1; j < card.sets.length; j++) {
       const s = card.sets[j];
-      if (isDone(s) || !s.target || s.target.weight != null) continue;
-
-      // Back-off sets carry no target RPE to re-anchor against — their load is a
-      // fixed drop off the top set, so fill it directly from the demonstrated
-      // top weight rather than the RPE-derived path below. The % drop applies to
-      // the TOTAL load; the filled value is back in added space.
-      if (s.target.role === "backoff" && s.target.backoffFraction != null) {
-        const weight = roundToLoadable(
-          (gWeight + offset) * s.target.backoffFraction - offset,
-        );
-        if (weight + offset > 0) {
-          applyAdjustmentToSet(s, { reps: s.target.reps, weight, rpe: null });
-        }
+      if (
+        isDone(s) ||
+        !s.target ||
+        s.target.role === "backoff" ||
+        s.target.weight != null
+      ) {
         continue;
       }
 
@@ -410,11 +525,12 @@ export function useWorkoutTracker() {
   }
 
   /**
-   * Proposed re-prescription for the set at `setIndex`, derived from the
-   * IMMEDIATELY PRECEDING completed set's outcome via the exercise's RPE matrix.
-   * Null unless: the predecessor is done with valid reps/weight/RPE, this set is
-   * still pending and prescription-backed, and the proposal actually differs
-   * from the current target (so trivial deviations surface nothing).
+   * Proposed re-prescription for the set at `setIndex` (straight sets only),
+   * derived from the IMMEDIATELY PRECEDING completed set's outcome via the RPE
+   * matrix. Null unless: the predecessor is done with valid reps/weight/RPE,
+   * this set is still pending and non-backoff prescription-backed, and the
+   * proposal actually differs from the current target. Never competes with
+   * live top-set → back-off derivation.
    */
   function proposalFor(
     card: ExerciseCard,
@@ -422,7 +538,9 @@ export function useWorkoutTracker() {
   ): SetAdjustment | null {
     if (setIndex <= 0) return null;
     const cur = card.sets[setIndex];
-    if (!cur || isDone(cur) || !cur.target) return null;
+    if (!cur || isDone(cur) || !cur.target || cur.target.role === "backoff") {
+      return null;
+    }
     const prev = card.sets[setIndex - 1];
     if (!prev || !isDone(prev)) return null;
 
@@ -432,25 +550,13 @@ export function useWorkoutTracker() {
     const pRpe = parseFloat(prev.rpe);
     if (!(pReps >= 1) || !(pWeight + offset > 0) || isNaN(pRpe)) return null;
 
-    const matrix =
-      exercisesMap.value[card.exerciseId]?.rpeMatrix ?? DEFAULT_RPE_MATRIX;
-    const proposal = proposeSetAdjustment(
+    const matrix = resolveRpeMatrix(card.exerciseId);
+    return proposeSetAdjustment(
       matrix,
       { weight: pWeight, reps: pReps, rpe: pRpe },
       { reps: cur.target.reps, rpe: cur.target.rpe, weight: cur.target.weight },
       offset,
     );
-    if (cur.target.role === "backoff") {
-      // Back-off load is a fixed % drop. Re-prescribe only downward: if the drop
-      // lands heavier than backOffRpe allows, reduce it. Cold-start fills are
-      // handled by fillColdStartFromGovernor.
-      return proposal !== null &&
-        cur.target.weight !== null &&
-        proposal.weight < cur.target.weight
-        ? proposal
-        : null;
-    }
-    return proposal;
   }
 
   /**
@@ -474,12 +580,10 @@ export function useWorkoutTracker() {
 
   /**
    * Applies the green-dot proposal to the set at setIndex, then cascades it to
-   * the remaining pending sets OF THIS CARD ONLY — the accepted capacity is a
-   * fact about this exercise; other exercises' loads live on different strength
-   * curves. Back-off rows keep their contract (a fixed % drop off the top set):
-   * when the top set was re-prescribed they rescale from its new weight, never
-   * through the RPE-matrix path, and are otherwise only ever adjusted DOWN
-   * (mirroring proposalFor's guard).
+   * the remaining pending straight sets OF THIS CARD ONLY — the accepted
+   * capacity is a fact about this exercise; other exercises' loads live on
+   * different strength curves. Back-off rows are driven exclusively by live
+   * top-set derivation and are never touched here.
    */
   function applyProposal(card: ExerciseCard, setIndex: number): void {
     const proposal = proposalFor(card, setIndex);
@@ -488,35 +592,13 @@ export function useWorkoutTracker() {
     if (!set) return;
     applyAdjustmentToSet(set, proposal);
 
+    if (proposal.rpe == null) return;
     const offset = offsetFor(card);
-    const matrix =
-      exercisesMap.value[card.exerciseId]?.rpeMatrix ?? DEFAULT_RPE_MATRIX;
+    const matrix = resolveRpeMatrix(card.exerciseId);
     for (let s = setIndex + 1; s < card.sets.length; s++) {
       const cur = card.sets[s];
-      if (isDone(cur) || !cur.target) continue;
+      if (isDone(cur) || !cur.target || cur.target.role === "backoff") continue;
 
-      // Back-off rows scale directly off the re-prescribed top set rather than
-      // through the RPE matrix (matching fillColdStartFromGovernor's contract).
-      // The % drop applies to the TOTAL load.
-      if (
-        cur.target.role === "backoff" &&
-        set.target?.role === "top" &&
-        cur.target.backoffFraction != null
-      ) {
-        const weight = roundToLoadable(
-          (proposal.weight + offset) * cur.target.backoffFraction - offset,
-        );
-        if (weight + offset > 0) {
-          applyAdjustmentToSet(cur, {
-            reps: cur.target.reps,
-            weight,
-            rpe: cur.target.rpe,
-          });
-        }
-        continue;
-      }
-
-      if (proposal.rpe == null) continue;
       const cascaded = proposeSetAdjustment(
         matrix,
         { weight: proposal.weight, reps: proposal.reps, rpe: proposal.rpe },
@@ -527,21 +609,13 @@ export function useWorkoutTracker() {
         },
         offset,
       );
-      if (!cascaded) continue;
-      // Back-off sets are only ever adjusted DOWN (mirroring proposalFor's guard).
-      if (
-        cur.target.role === "backoff" &&
-        !(cur.target.weight == null || cascaded.weight < cur.target.weight)
-      ) {
-        continue;
-      }
-      applyAdjustmentToSet(cur, cascaded);
+      if (cascaded) applyAdjustmentToSet(cur, cascaded);
     }
   }
 
   const addCardFor = (id: string, name: string) => {
     addedNames.value[id] = name;
-    // Load the full record so its custom RPE matrix / bodyweightFactor apply.
+    // Load the full record so its bodyweightFactor and metadata apply.
     ensureExerciseLoaded(id);
     cards.value.push({
       id: crypto.randomUUID(),

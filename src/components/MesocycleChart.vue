@@ -13,7 +13,8 @@ import {
 } from "chart.js";
 import { Line } from "vue-chartjs";
 import type { FocusProfile, PeriodizationFocus } from "../db/types";
-import { FOCUS_META } from "../config/periodization";
+import { FOCUS_META, formatFocusProfile } from "../config/periodization";
+import { matrixPct, resolveRpeMatrix } from "../engine/matrix";
 
 // Tree-shaken registration: only what the two trend lines need.
 ChartJS.register(
@@ -58,11 +59,22 @@ const cssValue = (token: string, fallback: string) => {
 const intensityColor = computed(() => cssValue("--color-accent", "#1fc7b9"));
 const volumeColor = computed(() => cssValue("--color-chart-volume", "#64748b"));
 
+const rpeMatrix = resolveRpeMatrix();
+
 const volumes = computed(() =>
-  props.weeks.map((w) => FOCUS_META[w.focus].volume),
+  props.weeks.map((w) => {
+    const base = FOCUS_META[w.focus].volume;
+    const defaultMult = w.focus === "deload" ? 0.5 : 1.0;
+    const mult = w.setMultiplier ?? defaultMult;
+    return Math.min(1, Math.max(0.05, base * (mult / defaultMult)));
+  }),
 );
 const intensities = computed(() =>
-  props.weeks.map((w) => FOCUS_META[w.focus].intensity),
+  props.weeks.map((w) =>
+    w.targetReps != null
+      ? matrixPct(rpeMatrix, w.targetReps, w.targetRpe)
+      : FOCUS_META[w.focus].intensity,
+  ),
 );
 
 const markerRadius = computed(() => (count.value > 12 ? 2 : 3));
@@ -160,7 +172,7 @@ const currentWeekFill = computed(
                 : 'h-1.5 opacity-80 hover:opacity-100',
             ]"
             :style="{ backgroundColor: FOCUS_META[week.focus].colorVar }"
-            :title="`Week ${i + 1} — ${FOCUS_META[week.focus].label}`"
+            :title="`Week ${i + 1} — ${FOCUS_META[week.focus].label} (${formatFocusProfile(week)})`"
           >
             <span
               v-if="i === currentWeekIndex"

@@ -1,14 +1,23 @@
 <script setup lang="ts">
 import { computed, ref, watch } from "vue";
 import type {
+  FocusProfile,
   RoutineExerciseConfig,
   SetStructure,
   WeightIncrementUnit,
 } from "../db/types";
-import { defaultSlotConfig, normalizeSlotConfig } from "../config/progression";
+import {
+  DEFAULT_SLOT_CONFIG,
+  DEFAULT_TOPSET_EXTRAS,
+  defaultSlotConfig,
+  normalizeSlotConfig,
+} from "../config/progression";
+import { FOCUS_META, formatFocusProfile } from "../config/periodization";
+import { snapRpe } from "../engine/matrix";
 import { getProgressionState } from "../db/repository";
 import AppBottomSheet from "./AppBottomSheet.vue";
 import ConfirmDialog from "./ConfirmDialog.vue";
+import InfoIcon from "./InfoIcon.vue";
 import WeightIncrementField from "./WeightIncrementField.vue";
 import ProgressionPreviewCard from "./ProgressionPreviewCard.vue";
 
@@ -25,6 +34,7 @@ const props = defineProps<{
   initialConfig?: RoutineExerciseConfig;
   initialNotes?: string;
   periodizationEnabled?: boolean;
+  activeFocusProfile?: FocusProfile | null;
   initialC1rm?: number | null;
 }>();
 
@@ -84,9 +94,9 @@ const changeStructure = (structure: SetStructure) => {
     targetSets: prev.targetSets,
     targetReps: prev.targetReps,
     targetRpe: prev.targetRpe,
-    backOffSets: prev.backOffSets ?? 3,
+    backOffSets: prev.backOffSets ?? DEFAULT_TOPSET_EXTRAS.backOffSets,
     backOffReps: prev.backOffReps ?? prev.targetReps,
-    percentageDrop: prev.percentageDrop ?? 10,
+    percentageDrop: prev.percentageDrop ?? DEFAULT_TOPSET_EXTRAS.percentageDrop,
     weightIncrement: prev.weightIncrement,
     incrementUnit: prev.incrementUnit,
     drivesProgression: prev.drivesProgression,
@@ -104,16 +114,85 @@ const incrementUnit = computed<WeightIncrementUnit>({
   set: (v) => (form.value.incrementUnit = v),
 });
 
+const sanitizeConfig = (raw: RoutineExerciseConfig): RoutineExerciseConfig => {
+  const targetSets = Math.max(
+    1,
+    Math.round(
+      Number.isFinite(raw.targetSets)
+        ? raw.targetSets
+        : DEFAULT_SLOT_CONFIG.targetSets,
+    ),
+  );
+  const targetReps = Math.max(
+    1,
+    Math.round(
+      Number.isFinite(raw.targetReps)
+        ? raw.targetReps
+        : DEFAULT_SLOT_CONFIG.targetReps,
+    ),
+  );
+  const targetRpe = snapRpe(
+    Number.isFinite(raw.targetRpe)
+      ? raw.targetRpe
+      : DEFAULT_SLOT_CONFIG.targetRpe,
+  );
+  const weightIncrement = Math.max(
+    0,
+    Number.isFinite(raw.weightIncrement)
+      ? raw.weightIncrement
+      : DEFAULT_SLOT_CONFIG.weightIncrement,
+  );
+
+  const base: Partial<RoutineExerciseConfig> = {
+    ...raw,
+    targetSets,
+    targetReps,
+    targetRpe,
+    weightIncrement,
+  };
+
+  if (raw.setStructure === "topset_backoff") {
+    base.backOffSets = Math.max(
+      0,
+      Math.round(
+        Number.isFinite(raw.backOffSets)
+          ? raw.backOffSets!
+          : DEFAULT_TOPSET_EXTRAS.backOffSets,
+      ),
+    );
+    base.backOffReps = Math.max(
+      1,
+      Math.round(
+        Number.isFinite(raw.backOffReps) ? raw.backOffReps! : targetReps,
+      ),
+    );
+    base.percentageDrop = Math.min(
+      50,
+      Math.max(
+        0,
+        Number.isFinite(raw.percentageDrop)
+          ? raw.percentageDrop!
+          : DEFAULT_TOPSET_EXTRAS.percentageDrop,
+      ),
+    );
+  }
+
+  return normalizeSlotConfig(base);
+};
+
 const close = () => {
   open.value = false;
 };
 
 const save = () => {
   incrementField.value?.commit();
-  const normalized = normalizeSlotConfig(form.value);
+  const normalized = sanitizeConfig(form.value);
   emit("save-notes", configNotes.value.trim() || undefined);
   emit("save", normalized);
 };
+
+const inputClass =
+  "w-full rounded-lg border border-border-light dark:border-border-dark bg-surface-light dark:bg-surface-dark px-3 py-2.5 font-mono text-sm text-text-h-light dark:text-text-h-dark focus:border-accent/50 focus:outline-none";
 </script>
 
 <template>
@@ -156,11 +235,14 @@ const save = () => {
     <div class="px-5 py-5 flex flex-col gap-5">
       <!-- Set structure selector -->
       <div class="flex flex-col gap-1.5">
-        <label
-          class="text-xs font-bold uppercase tracking-wider text-text-light dark:text-text-dark opacity-60"
-        >
-          Set Structure
-        </label>
+        <span class="flex items-center gap-1">
+          <label
+            class="text-xs font-bold uppercase tracking-wider text-text-light dark:text-text-dark opacity-60"
+          >
+            Set Structure
+          </label>
+          <InfoIcon topic="setStructure" />
+        </span>
         <div
           class="flex gap-1 p-1 rounded-xl border border-border-light dark:border-border-dark bg-surface-light dark:bg-surface-dark"
         >
@@ -195,9 +277,10 @@ const save = () => {
           <input
             v-model.number="form.targetSets"
             v-numpad="'integer'"
+            v-keynav
             type="number"
             min="1"
-            class="w-full rounded-lg border border-border-light dark:border-border-dark bg-surface-light dark:bg-surface-dark px-3 py-2.5 font-mono text-sm text-text-h-light dark:text-text-h-dark focus:border-accent/50 focus:outline-none"
+            :class="inputClass"
           />
         </div>
         <div class="flex flex-col gap-1.5">
@@ -209,25 +292,30 @@ const save = () => {
           <input
             v-model.number="form.targetReps"
             v-numpad="'integer'"
+            v-keynav
             type="number"
             min="1"
-            class="w-full rounded-lg border border-border-light dark:border-border-dark bg-surface-light dark:bg-surface-dark px-3 py-2.5 font-mono text-sm text-text-h-light dark:text-text-h-dark focus:border-accent/50 focus:outline-none"
+            :class="inputClass"
           />
         </div>
         <div class="flex flex-col gap-1.5">
-          <label
-            class="text-xs font-bold uppercase tracking-wider text-text-light dark:text-text-dark opacity-60"
-          >
-            Target RPE
-          </label>
+          <span class="flex items-center gap-1">
+            <label
+              class="text-xs font-bold uppercase tracking-wider text-text-light dark:text-text-dark opacity-60"
+            >
+              Target RPE
+            </label>
+            <InfoIcon topic="targetRpe" />
+          </span>
           <input
             v-model.number="form.targetRpe"
             v-numpad="'decimal'"
+            v-keynav
             type="number"
             min="6"
             max="10"
             step="0.5"
-            class="w-full rounded-lg border border-border-light dark:border-border-dark bg-surface-light dark:bg-surface-dark px-3 py-2.5 font-mono text-sm text-text-h-light dark:text-text-h-dark focus:border-accent/50 focus:outline-none"
+            :class="inputClass"
           />
         </div>
       </div>
@@ -244,82 +332,109 @@ const save = () => {
             <input
               v-model.number="form.targetReps"
               v-numpad="'integer'"
+              v-keynav
               type="number"
               min="1"
-              class="w-full rounded-lg border border-border-light dark:border-border-dark bg-surface-light dark:bg-surface-dark px-3 py-2.5 font-mono text-sm text-text-h-light dark:text-text-h-dark focus:border-accent/50 focus:outline-none"
+              :class="inputClass"
             />
           </div>
           <div class="flex flex-col gap-1.5">
-            <label
-              class="text-xs font-bold uppercase tracking-wider text-text-light dark:text-text-dark opacity-60"
-            >
-              Top Set RPE
-            </label>
+            <span class="flex items-center gap-1">
+              <label
+                class="text-xs font-bold uppercase tracking-wider text-text-light dark:text-text-dark opacity-60"
+              >
+                Top Set RPE
+              </label>
+              <InfoIcon topic="targetRpe" />
+            </span>
             <input
               v-model.number="form.targetRpe"
               v-numpad="'decimal'"
+              v-keynav
               type="number"
               min="6"
               max="10"
               step="0.5"
-              class="w-full rounded-lg border border-border-light dark:border-border-dark bg-surface-light dark:bg-surface-dark px-3 py-2.5 font-mono text-sm text-text-h-light dark:text-text-h-dark focus:border-accent/50 focus:outline-none"
+              :class="inputClass"
             />
           </div>
         </div>
         <div class="grid grid-cols-3 gap-3">
           <div class="flex flex-col gap-1.5">
-            <label
-              class="text-xs font-bold uppercase tracking-wider text-text-light dark:text-text-dark opacity-60"
-            >
-              Back-Off Sets
-            </label>
+            <span class="flex items-center gap-1">
+              <label
+                class="text-xs font-bold uppercase tracking-wider text-text-light dark:text-text-dark opacity-60 truncate"
+              >
+                Back-Offs
+              </label>
+              <InfoIcon topic="backOffSets" />
+            </span>
             <input
               v-model.number="form.backOffSets"
               v-numpad="'integer'"
+              v-keynav
               type="number"
               min="0"
-              class="w-full rounded-lg border border-border-light dark:border-border-dark bg-surface-light dark:bg-surface-dark px-3 py-2.5 font-mono text-sm text-text-h-light dark:text-text-h-dark focus:border-accent/50 focus:outline-none"
+              :class="inputClass"
             />
           </div>
           <div class="flex flex-col gap-1.5">
-            <label
-              class="text-xs font-bold uppercase tracking-wider text-text-light dark:text-text-dark opacity-60"
-            >
-              Back-Off Reps
-            </label>
+            <span class="flex items-center gap-1">
+              <label
+                class="text-xs font-bold uppercase tracking-wider text-text-light dark:text-text-dark opacity-60 truncate"
+              >
+                BO Reps
+              </label>
+              <InfoIcon topic="backOffReps" />
+            </span>
             <input
               v-model.number="form.backOffReps"
               v-numpad="'integer'"
+              v-keynav
               type="number"
               min="1"
-              class="w-full rounded-lg border border-border-light dark:border-border-dark bg-surface-light dark:bg-surface-dark px-3 py-2.5 font-mono text-sm text-text-h-light dark:text-text-h-dark focus:border-accent/50 focus:outline-none"
+              :class="inputClass"
             />
           </div>
           <div class="flex flex-col gap-1.5">
-            <label
-              class="text-xs font-bold uppercase tracking-wider text-text-light dark:text-text-dark opacity-60"
-            >
-              Drop (%)
-            </label>
-            <input
-              v-model.number="form.percentageDrop"
-              v-numpad="'decimal'"
-              type="number"
-              min="0"
-              max="50"
-              class="w-full rounded-lg border border-border-light dark:border-border-dark bg-surface-light dark:bg-surface-dark px-3 py-2.5 font-mono text-sm text-text-h-light dark:text-text-h-dark focus:border-accent/50 focus:outline-none"
-            />
+            <span class="flex items-center gap-1">
+              <label
+                class="text-xs font-bold uppercase tracking-wider text-text-light dark:text-text-dark opacity-60 truncate"
+              >
+                Drop
+              </label>
+              <InfoIcon topic="percentageDrop" />
+            </span>
+            <div class="relative">
+              <input
+                v-model.number="form.percentageDrop"
+                v-numpad="'decimal'"
+                v-keynav
+                type="number"
+                min="0"
+                max="50"
+                :class="[inputClass, 'pr-7']"
+              />
+              <span
+                class="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 text-xs font-semibold text-text-light dark:text-text-dark opacity-50"
+              >
+                %
+              </span>
+            </div>
           </div>
         </div>
       </div>
 
       <!-- Drives progression toggle -->
       <div class="flex flex-col gap-1.5">
-        <label
-          class="text-xs font-bold uppercase tracking-wider text-text-light dark:text-text-dark opacity-60"
-        >
-          Drives Progression
-        </label>
+        <span class="flex items-center gap-1">
+          <label
+            class="text-xs font-bold uppercase tracking-wider text-text-light dark:text-text-dark opacity-60"
+          >
+            Drives Progression
+          </label>
+          <InfoIcon topic="drivesProgression" />
+        </span>
         <button
           type="button"
           role="switch"
@@ -348,6 +463,13 @@ const save = () => {
             Off
           </span>
         </button>
+        <p class="text-xs text-text-light dark:text-text-dark opacity-60">
+          {{
+            form.drivesProgression
+              ? "Proposes c1RM updates on the workout summary sheet after each session."
+              : "Still prescribes weights from c1RM without proposing c1RM updates."
+          }}
+        </p>
       </div>
 
       <!-- Weight increment (only when drivesProgression is on) -->
@@ -356,15 +478,19 @@ const save = () => {
         ref="incrementField"
         v-model:value="incrementValue"
         v-model:unit="incrementUnit"
+        info-topic="weightIncrement"
       />
 
       <!-- Periodized toggle (when plan has periodization) -->
       <div v-if="periodizationEnabled" class="flex flex-col gap-1.5">
-        <label
-          class="text-xs font-bold uppercase tracking-wider text-text-light dark:text-text-dark opacity-60"
-        >
-          Follow Plan Periodization
-        </label>
+        <span class="flex items-center gap-1">
+          <label
+            class="text-xs font-bold uppercase tracking-wider text-text-light dark:text-text-dark opacity-60"
+          >
+            Follow Plan Periodization
+          </label>
+          <InfoIcon topic="periodized" />
+        </span>
         <button
           type="button"
           role="switch"
@@ -393,10 +519,42 @@ const save = () => {
             Off
           </span>
         </button>
+        <div
+          v-if="form.periodized && activeFocusProfile"
+          class="flex flex-wrap items-center gap-1.5 text-xs text-text-light dark:text-text-dark"
+        >
+          <span class="opacity-65">Active profile:</span>
+          <span
+            class="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-bold"
+            :style="{
+              color: FOCUS_META[activeFocusProfile.focus].colorVar,
+              backgroundColor: `color-mix(in srgb, ${FOCUS_META[activeFocusProfile.focus].colorVar} 14%, transparent)`,
+            }"
+          >
+            {{ FOCUS_META[activeFocusProfile.focus].label }} ·
+            <span class="font-mono font-semibold">{{
+              formatFocusProfile(activeFocusProfile)
+            }}</span>
+          </span>
+        </div>
+        <p
+          v-else
+          class="text-xs text-text-light dark:text-text-dark opacity-60"
+        >
+          {{
+            form.periodized
+              ? "Plan periodization overrides reps, RPE, and deload volume."
+              : "Keeps this slot's own sets, reps, and RPE across all weeks (including deloads)."
+          }}
+        </p>
       </div>
 
       <!-- Progression Preview -->
-      <ProgressionPreviewCard :config="form" :c1rm="effectiveC1rm" />
+      <ProgressionPreviewCard
+        :config="form"
+        :c1rm="effectiveC1rm"
+        :active-focus-profile="periodizationEnabled ? activeFocusProfile : null"
+      />
 
       <!-- Global exercise notes -->
       <div class="flex flex-col gap-1.5">
@@ -436,7 +594,6 @@ const save = () => {
       title="Remove exercise?"
       :message="`Remove ${exerciseName} from this routine?`"
       confirm-label="Remove"
-      destructive
       @confirm="emit('remove')"
     />
   </AppBottomSheet>

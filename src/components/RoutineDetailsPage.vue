@@ -6,10 +6,17 @@ import { db } from "../db/db";
 import type {
   Routine,
   Exercise,
+  FocusProfile,
+  PeriodizationMode,
   RoutineExercise,
   RoutineExerciseConfig,
 } from "../db/types";
 import { useSortableList } from "../composables/useSortableList";
+import { FOCUS_META, formatFocusProfile } from "../config/periodization";
+import {
+  resolveFocusProfile,
+  type ResolvedPeriodization,
+} from "../engine/periodization";
 import {
   updateRoutine,
   deleteRoutine,
@@ -32,9 +39,10 @@ const router = useRouter();
 // --- Live data ---
 const routine = ref<Routine | null>(null);
 const exercisesMap = ref<Record<string, Exercise>>({});
-// True when some plan that includes this routine has a configured mesocycle —
-// only then can periodization modify (and thus the user lock) exercise fields.
+// Periodization context from the owning plan (active plan wins).
 const periodizationEnabled = ref(false);
+const planPeriodizationMode = ref<PeriodizationMode>("none");
+const activePeriodization = ref<ResolvedPeriodization | null>(null);
 const loading = ref(true);
 let subscription: { unsubscribe(): void } | undefined;
 
@@ -47,10 +55,21 @@ onMounted(() => {
     );
 
     const plans = await db.plans.toArray();
-    const periodized = plans.some(
-      (p) => p.routineIds.includes(r.id) && p.periodizationMode !== "none",
-    );
-    return { routine: r, exercisesMap: eMap, periodizationEnabled: periodized };
+    const owningPlan =
+      plans.find((p) => p.active && p.routineIds.includes(r.id)) ??
+      plans.find((p) => p.routineIds.includes(r.id));
+    const mode: PeriodizationMode = owningPlan?.periodizationMode ?? "none";
+    const resolved = owningPlan
+      ? resolveFocusProfile(owningPlan, r.id, Date.now())
+      : null;
+
+    return {
+      routine: r,
+      exercisesMap: eMap,
+      periodizationEnabled: mode !== "none",
+      planPeriodizationMode: mode,
+      activePeriodization: resolved,
+    };
   }).subscribe({
     next: (result) => {
       loading.value = false;
@@ -58,6 +77,8 @@ onMounted(() => {
         routine.value = result.routine;
         exercisesMap.value = result.exercisesMap;
         periodizationEnabled.value = result.periodizationEnabled;
+        planPeriodizationMode.value = result.planPeriodizationMode;
+        activePeriodization.value = result.activePeriodization;
       }
     },
     error: (err) => {
@@ -259,21 +280,28 @@ useSortableList(exerciseListEl, {
 });
 
 // --- Display helpers ---
+const activeFocusProfile = computed<FocusProfile | null>(
+  () => activePeriodization.value?.profile ?? null,
+);
+
 const getProgressionLabel = (config?: RoutineExerciseConfig) => {
   if (!config) return "Not configured";
-  const base =
+  const parts: string[] = [
     config.setStructure === "topset_backoff"
       ? "Top Set + Back-Off"
-      : "Straight Sets";
-  return config.drivesProgression ? base : `${base} · Static`;
+      : "Straight Sets",
+  ];
+  if (!config.drivesProgression) parts.push("Static");
+  if (periodizationEnabled.value && !config.periodized) parts.push("Fixed");
+  return parts.join(" · ");
 };
 
 const getSummary = (config?: RoutineExerciseConfig) => {
   if (!config) return "—";
   if (config.setStructure === "topset_backoff") {
-    return `1 × ${config.targetReps} + ${config.backOffSets ?? 3}×${config.backOffReps ?? config.targetReps}`;
+    return `1×${config.targetReps} + ${config.backOffSets ?? 3}×${config.backOffReps ?? config.targetReps} @ ${config.targetRpe}`;
   }
-  return `${config.targetSets} × ${config.targetReps}`;
+  return `${config.targetSets} × ${config.targetReps} @ ${config.targetRpe}`;
 };
 </script>
 
@@ -306,12 +334,47 @@ const getSummary = (config?: RoutineExerciseConfig) => {
         v-if="routine"
         class="flex flex-col gap-3 md:flex-row md:items-start md:justify-between"
       >
-        <div class="min-w-0 mb-3">
+        <div class="min-w-0 mb-3 flex flex-col gap-2">
           <h1
             class="text-3xl font-bold tracking-tight text-text-h-light dark:text-text-h-dark"
           >
             {{ routine.name }}
           </h1>
+          <div
+            v-if="activeFocusProfile && activePeriodization"
+            class="flex flex-wrap items-center gap-2"
+          >
+            <span
+              class="inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-bold"
+              :style="{
+                color: FOCUS_META[activeFocusProfile.focus].colorVar,
+                backgroundColor: `color-mix(in srgb, ${FOCUS_META[activeFocusProfile.focus].colorVar} 14%, transparent)`,
+              }"
+            >
+              <span>{{ FOCUS_META[activeFocusProfile.focus].label }}</span>
+              <span class="font-mono font-semibold">
+                · {{ formatFocusProfile(activeFocusProfile) }}
+              </span>
+            </span>
+            <span
+              v-if="
+                activePeriodization.weekIndex != null &&
+                activePeriodization.weekCount != null
+              "
+              class="font-mono text-xs text-text-light dark:text-text-dark opacity-60"
+            >
+              {{ planPeriodizationMode === "dup" ? "DUP" : "Block" }} · Week
+              {{ activePeriodization.weekIndex + 1 }}/{{
+                activePeriodization.weekCount
+              }}
+            </span>
+            <span
+              v-else-if="planPeriodizationMode === 'dup'"
+              class="font-mono text-xs text-text-light dark:text-text-dark opacity-60"
+            >
+              DUP
+            </span>
+          </div>
         </div>
         <div class="flex items-center gap-2 self-start md:shrink-0">
           <button
@@ -527,6 +590,7 @@ const getSummary = (config?: RoutineExerciseConfig) => {
     :initial-config="initialConfig"
     :initial-notes="exercisesMap[configExerciseId]?.notes"
     :periodization-enabled="periodizationEnabled"
+    :active-focus-profile="activeFocusProfile"
     @save="handleSaveConfig"
     @save-notes="handleSaveNotes"
     @remove="handleRemoveExercise"

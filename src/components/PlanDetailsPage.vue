@@ -17,14 +17,19 @@ import {
   createRoutine,
   getExercisesByIds,
   getRoutinesByIds,
-  setPlanMesocycle,
+  setPlanPeriodization,
   setPlanWeekOverride,
   type PlanInput,
+  type PlanPeriodizationInput,
   type RoutineInput,
 } from "../db/repository";
-import { FOCUS_META, FOCUS_ORDER } from "../config/periodization";
+import {
+  FOCUS_META,
+  FOCUS_ORDER,
+  formatFocusProfile,
+} from "../config/periodization";
 import { getConfigSetCount } from "../utils/progression";
-import { periodizationPosition } from "../engine/service";
+import { weekBoundary, weekProgressFrom } from "../engine/periodization";
 import AppFab from "./AppFab.vue";
 import PlanFormSheet from "./PlanFormSheet.vue";
 import RoutineFormSheet from "./RoutineFormSheet.vue";
@@ -124,44 +129,55 @@ const handleSavePlan = async (input: PlanInput) => {
   showPlanForm.value = false;
 };
 
-// --- Periodization (mesocycle) ---
+// --- Periodization (None / Block / DUP) ---
 const showMesocycleSheet = ref(false);
 
-const mesocycleInitial = computed(() => plan.value?.mesocycle ?? []);
-
-const currentMesocycleWeekIndex = ref<number | null>(null);
-const currentMesocycleWeekProgress = ref<number | undefined>(undefined);
+const currentCycleWeekIndex = ref<number | null>(null);
+const currentCycleWeekProgress = ref<number | undefined>(undefined);
 
 let refreshInterval: ReturnType<typeof setInterval> | undefined;
 
+const refreshCyclePosition = () => {
+  const p = plan.value;
+  if (!p) {
+    currentCycleWeekIndex.value = null;
+    currentCycleWeekProgress.value = undefined;
+    return;
+  }
+
+  const cycleLen =
+    p.periodizationMode === "block" && p.mesocycle?.length
+      ? p.mesocycle.length
+      : p.periodizationMode === "dup" &&
+          p.deloadEveryNWeeks != null &&
+          p.deloadEveryNWeeks >= 1
+        ? p.deloadEveryNWeeks
+        : 0;
+
+  if (cycleLen > 0) {
+    const now = Date.now();
+    const { absWeek, weekStartTs } = weekBoundary(p, now);
+    currentCycleWeekIndex.value = ((absWeek % cycleLen) + cycleLen) % cycleLen;
+    currentCycleWeekProgress.value = weekProgressFrom(weekStartTs, now);
+  } else {
+    currentCycleWeekIndex.value = null;
+    currentCycleWeekProgress.value = undefined;
+  }
+};
+
 watch(
-  // Also re-run when the mesocycle config/override itself changes (e.g. right
-  // after MesocycleSheet saves) — watching only `id` missed that, since
-  // editing periodization doesn't change which plan is loaded.
   () =>
     [
       plan.value?.id,
+      plan.value?.periodizationMode,
       plan.value?.mesocycle,
+      plan.value?.deloadEveryNWeeks,
       plan.value?.mesocycleWeekOverride,
     ] as const,
-  async () => {
-    // Clear existing interval.
+  () => {
     if (refreshInterval) clearInterval(refreshInterval);
-
-    // Recompute the current week index whenever the plan changes.
-    const checkCurrentWeek = async () => {
-      if (plan.value?.mesocycle?.length) {
-        const pos = await periodizationPosition(plan.value, Date.now());
-        currentMesocycleWeekIndex.value = pos?.weekIndex ?? null;
-        currentMesocycleWeekProgress.value = pos?.weekProgress;
-      } else {
-        currentMesocycleWeekIndex.value = null;
-        currentMesocycleWeekProgress.value = undefined;
-      }
-    };
-    await checkCurrentWeek();
-    // Recheck every minute to keep it in sync.
-    refreshInterval = setInterval(checkCurrentWeek, 60_000);
+    refreshCyclePosition();
+    refreshInterval = setInterval(refreshCyclePosition, 60_000);
   },
 );
 
@@ -173,16 +189,36 @@ const openEditMesocycle = () => {
   showMesocycleSheet.value = true;
 };
 
-const handleSaveMesocycle = async (
-  weeks: FocusProfile[],
-  override?: Plan["mesocycleWeekOverride"],
+const handleSavePeriodization = async (
+  periodization: PlanPeriodizationInput,
+  override: Plan["mesocycleWeekOverride"] | undefined,
 ) => {
-  await setPlanMesocycle(props.id, weeks);
-  if (override !== undefined) {
-    await setPlanWeekOverride(props.id, override);
-  }
+  await setPlanPeriodization(props.id, periodization);
+  await setPlanWeekOverride(props.id, override);
   showMesocycleSheet.value = false;
 };
+
+const isBlockMode = computed(
+  () =>
+    plan.value?.periodizationMode === "block" && !!plan.value.mesocycle?.length,
+);
+
+const isDupMode = computed(() => plan.value?.periodizationMode === "dup");
+
+const activeBlockWeekProfile = computed<FocusProfile | null>(() => {
+  if (!isBlockMode.value || currentCycleWeekIndex.value == null) return null;
+  return plan.value?.mesocycle?.[currentCycleWeekIndex.value] ?? null;
+});
+
+const isDupDeloadWeek = computed(
+  () =>
+    isDupMode.value &&
+    plan.value?.deloadEveryNWeeks != null &&
+    currentCycleWeekIndex.value === plan.value.deloadEveryNWeeks - 1,
+);
+
+const routineFocusOf = (routineId: string): FocusProfile | null =>
+  isDupMode.value ? (plan.value?.routineFocuses?.[routineId] ?? null) : null;
 
 // "2 Hypertrophy · 2 Strength · 1 Peaking · 1 Deload" in canonical focus order.
 const mesocycleBreakdown = computed(() => {
@@ -389,25 +425,25 @@ const requestDeletePlan = () => {
           <InfoIcon topic="mesocycle" />
         </h2>
 
-        <!-- Populated — the whole card opens the editor -->
+        <!-- Block periodization — the whole card opens the editor -->
         <div
-          v-if="plan.mesocycle?.length"
+          v-if="isBlockMode && plan.mesocycle"
           class="group bg-surface-light dark:bg-surface-dark border border-border-light dark:border-border-dark rounded-xl shadow-sm p-5 flex flex-col gap-4 cursor-pointer transition-colors duration-150 hover:bg-surface-light-hover dark:hover:bg-surface-dark-hover"
           @click="openEditMesocycle"
         >
           <MesocycleChart
             :weeks="plan.mesocycle"
-            :current-week-index="currentMesocycleWeekIndex ?? undefined"
-            :current-week-progress="currentMesocycleWeekProgress"
+            :current-week-index="currentCycleWeekIndex ?? undefined"
+            :current-week-progress="currentCycleWeekProgress"
           />
           <div
-            class="border-t border-border-light dark:border-border-dark pt-3 flex items-end justify-between gap-3"
+            class="border-t border-border-light dark:border-border-dark pt-3 flex flex-wrap items-center justify-between gap-3"
           >
             <div class="min-w-0">
               <div
                 class="text-sm font-bold text-text-h-light dark:text-text-h-dark"
               >
-                {{ plan.mesocycle.length }}-week mesocycle
+                {{ plan.mesocycle.length }}-week Block
               </div>
               <div
                 class="text-xs text-text-light dark:text-text-dark opacity-60 truncate"
@@ -415,6 +451,97 @@ const requestDeletePlan = () => {
                 {{ mesocycleBreakdown }}
               </div>
             </div>
+            <span
+              v-if="activeBlockWeekProfile && currentCycleWeekIndex != null"
+              class="inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-bold shrink-0"
+              :style="{
+                color: FOCUS_META[activeBlockWeekProfile.focus].colorVar,
+                backgroundColor: `color-mix(in srgb, ${FOCUS_META[activeBlockWeekProfile.focus].colorVar} 14%, transparent)`,
+              }"
+            >
+              <span>W{{ currentCycleWeekIndex + 1 }}</span>
+              <span>·</span>
+              <span>{{ FOCUS_META[activeBlockWeekProfile.focus].short }}</span>
+              <span class="font-mono font-semibold">
+                {{ formatFocusProfile(activeBlockWeekProfile, true) }}
+              </span>
+            </span>
+          </div>
+        </div>
+
+        <!-- DUP periodization — the whole card opens the editor -->
+        <div
+          v-else-if="isDupMode"
+          class="group bg-surface-light dark:bg-surface-dark border border-border-light dark:border-border-dark rounded-xl shadow-sm p-5 flex flex-col gap-4 cursor-pointer transition-colors duration-150 hover:bg-surface-light-hover dark:hover:bg-surface-dark-hover"
+          @click="openEditMesocycle"
+        >
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div
+              class="text-sm font-bold text-text-h-light dark:text-text-h-dark"
+            >
+              Daily Undulating (DUP)
+            </div>
+            <span
+              v-if="plan.deloadEveryNWeeks && currentCycleWeekIndex != null"
+              class="rounded-md px-2 py-0.5 font-mono text-xs font-bold"
+              :class="
+                isDupDeloadWeek
+                  ? 'bg-slate-500/20 text-slate-600 dark:text-slate-300'
+                  : 'bg-accent/15 text-accent'
+              "
+            >
+              Week {{ currentCycleWeekIndex + 1 }} of {{ plan.deloadEveryNWeeks
+              }}{{ isDupDeloadWeek ? " · Deload" : "" }}
+            </span>
+          </div>
+
+          <div v-if="routines.length" class="flex flex-col gap-2">
+            <div
+              v-for="r in routines"
+              :key="r.id"
+              class="flex items-center justify-between gap-3 text-xs"
+            >
+              <span
+                class="font-semibold text-text-h-light dark:text-text-h-dark truncate"
+              >
+                {{ r.name }}
+              </span>
+              <span
+                v-if="routineFocusOf(r.id)"
+                class="inline-flex items-center gap-1.5 rounded-md px-2 py-0.5 font-bold shrink-0"
+                :style="{
+                  color: FOCUS_META[routineFocusOf(r.id)!.focus].colorVar,
+                  backgroundColor: `color-mix(in srgb, ${FOCUS_META[routineFocusOf(r.id)!.focus].colorVar} 14%, transparent)`,
+                }"
+              >
+                <span>{{ FOCUS_META[routineFocusOf(r.id)!.focus].short }}</span>
+                <span class="font-mono font-semibold">
+                  {{ formatFocusProfile(routineFocusOf(r.id)!, true) }}
+                </span>
+              </span>
+              <span
+                v-else
+                class="text-text-light dark:text-text-dark opacity-50 italic shrink-0"
+              >
+                Unassigned
+              </span>
+            </div>
+          </div>
+          <p
+            v-else
+            class="text-xs italic text-text-light dark:text-text-dark opacity-60"
+          >
+            Add routines below to assign each day's Focus Profile.
+          </p>
+
+          <div
+            class="border-t border-border-light dark:border-border-dark pt-3 text-xs text-text-light dark:text-text-dark opacity-60"
+          >
+            {{
+              plan.deloadEveryNWeeks
+                ? `Periodic deload every ${plan.deloadEveryNWeeks} weeks (${plan.deloadEveryNWeeks - 1} working + 1 deload)`
+                : "No periodic deload scheduled"
+            }}
           </div>
         </div>
 
@@ -425,8 +552,8 @@ const requestDeletePlan = () => {
           @click="openEditMesocycle"
         >
           <p class="text-sm text-text-light dark:text-text-dark opacity-60">
-            Plan a mesocycle to shape volume and intensity across training
-            weeks.
+            Configure Block or DUP periodization to shape target reps, RPE, and
+            deloads across weeks or sessions.
           </p>
           <span
             class="px-4 py-2 text-xs font-bold rounded-lg transition-colors duration-150 tracking-wider uppercase bg-accent text-bg-dark group-hover:bg-accent-hover"
@@ -465,11 +592,27 @@ const requestDeletePlan = () => {
             <div
               class="bg-black/5 dark:bg-white/5 px-5 py-4 border-b border-border-light dark:border-border-dark flex items-center justify-between gap-3"
             >
-              <h3
-                class="text-lg font-bold text-text-h-light dark:text-text-h-dark truncate"
-              >
-                {{ routine.name }}
-              </h3>
+              <div class="min-w-0 flex flex-col gap-1">
+                <h3
+                  class="text-lg font-bold text-text-h-light dark:text-text-h-dark truncate"
+                >
+                  {{ routine.name }}
+                </h3>
+                <span
+                  v-if="routineFocusOf(routine.id)"
+                  class="self-start inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-bold"
+                  :style="{
+                    color:
+                      FOCUS_META[routineFocusOf(routine.id)!.focus].colorVar,
+                    backgroundColor: `color-mix(in srgb, ${FOCUS_META[routineFocusOf(routine.id)!.focus].colorVar} 14%, transparent)`,
+                  }"
+                >
+                  {{ FOCUS_META[routineFocusOf(routine.id)!.focus].short }} ·
+                  <span class="font-mono font-semibold">{{
+                    formatFocusProfile(routineFocusOf(routine.id)!, true)
+                  }}</span>
+                </span>
+              </div>
               <span
                 class="text-xs font-mono text-text-light dark:text-text-dark opacity-50 shrink-0"
               >
@@ -501,7 +644,7 @@ const requestDeletePlan = () => {
                         {{ idx + 1 }}.
                       </span>
                       <h4
-                        class="font-bold text-text-h-light dark:text-text-h-dark text-sm sm:text-base break-words"
+                        class="font-bold text-text-h-light dark:text-text-h-dark text-sm md:text-base break-words"
                       >
                         {{
                           exercisesMap[rEx.exerciseId]?.name ||
@@ -517,7 +660,7 @@ const requestDeletePlan = () => {
                   </div>
                   <div class="text-right shrink-0 max-w-[45%] flex justify-end">
                     <span
-                      class="text-xs sm:text-sm text-text-h-light dark:text-text-h-dark font-mono font-semibold break-words text-right"
+                      class="text-xs md:text-sm text-text-h-light dark:text-text-h-dark font-mono font-semibold break-words text-right"
                     >
                       {{ getSetsAndReps(rEx.config) }}
                     </span>
@@ -585,10 +728,10 @@ const requestDeletePlan = () => {
 
     <MesocycleSheet
       v-model:open="showMesocycleSheet"
-      :is-editing="!!plan?.mesocycle?.length"
-      :initial="mesocycleInitial"
+      :is-editing="plan?.periodizationMode !== 'none'"
       :plan="plan"
-      @save="handleSaveMesocycle"
+      :routines="routines"
+      @save="handleSavePeriodization"
     />
 
     <ConfirmDialog

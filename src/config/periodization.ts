@@ -1,4 +1,19 @@
-import type { FocusProfile, PeriodizationFocus } from "../db/types";
+import type {
+  FocusProfile,
+  PeriodizationFocus,
+  PeriodizationMode,
+} from "../db/types";
+import { MATRIX_MAX_RPE, MATRIX_MIN_RPE, RPE_STEP } from "../engine/constants";
+
+/** Display options for the plan periodization mode segmented selector. */
+export const PERIODIZATION_MODES: {
+  value: PeriodizationMode;
+  label: string;
+}[] = [
+  { value: "none", label: "None" },
+  { value: "block", label: "Block" },
+  { value: "dup", label: "DUP" },
+];
 
 /**
  * Single source of truth for periodization focuses and their default Focus Profiles.
@@ -77,6 +92,68 @@ export const DEFAULT_FOCUS_PROFILES: Record<PeriodizationFocus, FocusProfile> =
 /** Fresh copy of the default Focus Profile for a given focus. */
 export function defaultFocusProfile(focus: PeriodizationFocus): FocusProfile {
   return { ...DEFAULT_FOCUS_PROFILES[focus] };
+}
+
+/** Clamp/snap a FocusProfile's editable fields into valid ranges before persisting. */
+export function sanitizeFocusProfile(profile: FocusProfile): FocusProfile {
+  const defaults = DEFAULT_FOCUS_PROFILES[profile.focus];
+  const rawRpe = Number.isFinite(profile.targetRpe)
+    ? profile.targetRpe
+    : defaults.targetRpe;
+  const clampedRpe = Math.min(
+    MATRIX_MAX_RPE,
+    Math.max(MATRIX_MIN_RPE, Math.round(rawRpe / RPE_STEP) * RPE_STEP),
+  );
+
+  const isDeload = profile.focus === "deload";
+  const targetReps = isDeload
+    ? null
+    : Math.max(
+        1,
+        Math.round(
+          profile.targetReps != null && Number.isFinite(profile.targetReps)
+            ? profile.targetReps
+            : (defaults.targetReps ?? 8),
+        ),
+      );
+
+  const rawMult =
+    profile.setMultiplier != null && Number.isFinite(profile.setMultiplier)
+      ? profile.setMultiplier
+      : (defaults.setMultiplier ?? (isDeload ? 0.5 : 1.0));
+  const setMultiplier =
+    Math.round(Math.min(2, Math.max(0.1, rawMult)) * 100) / 100;
+
+  return {
+    focus: profile.focus,
+    targetReps,
+    targetRpe: clampedRpe,
+    setMultiplier,
+  };
+}
+
+/** Human-readable summary of a FocusProfile's targets (e.g. "10 reps @ RPE 8" or "10 @ 8"). */
+export function formatFocusProfile(
+  profile: FocusProfile,
+  compact = false,
+): string {
+  const mult =
+    profile.setMultiplier ?? (profile.focus === "deload" ? 0.5 : 1.0);
+  const volPct = Math.round(mult * 100);
+
+  if (profile.targetReps == null) {
+    return compact
+      ? `RPE ${profile.targetRpe} · ${volPct}%`
+      : `RPE ${profile.targetRpe} · ${volPct}% sets`;
+  }
+
+  const base = compact
+    ? `${profile.targetReps} @ ${profile.targetRpe}`
+    : `${profile.targetReps} reps @ RPE ${profile.targetRpe}`;
+  if (volPct !== 100) {
+    return compact ? `${base} · ${volPct}%` : `${base} · ${volPct}% sets`;
+  }
+  return base;
 }
 
 /** Display/selection order for the focuses. */

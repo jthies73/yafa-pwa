@@ -46,17 +46,40 @@ It's the engine's model of effort. The app uses it both ways: to turn your train
 • Top Set + Back-off — one hard top set drives progression, followed by lighter back-off sets.
 • None — fixed prescription, no automatic progression.`,
   },
-  mesocycle: {
-    title: "Mesocycle",
-    body: `A multi-week training block where each week has a focus — hypertrophy, strength, peaking, or deload.
+  setStructure: {
+    title: "Set Structure",
+    body: `How sets are prescribed and evaluated for this slot:
 
-The focus nudges your targets (more volume, higher intensity, or a back-off week) without you re-planning every exercise. It shifts reps and target RPE; the weight always re-derives from those.`,
+• Straight Sets — all working sets share the same target reps and RPE. Hit every set at target to earn a progression proposal.
+• Top Set + Back-Off — one top set sets the pace (and drives progression), followed by lighter back-off sets automatically calculated from your actual logged top-set weight.`,
+  },
+  drivesProgression: {
+    title: "Drives Progression",
+    body: `Controls whether this slot proposes c1RM updates on the workout summary sheet after you finish.
+
+Turn it off for accessories or secondary slots where you still want prescribed weights derived from c1RM without triggering progression or reset proposals.`,
+  },
+  periodized: {
+    title: "Follow Plan Periodization",
+    body: `When enabled, your plan's active Focus Profile (Block week or DUP routine focus) overrides this slot's target reps, target RPE, and deload volume.
+
+Turn it off for isolation or accessory work that should keep its own fixed reps, RPE, and set count across every week.`,
+  },
+  mesocycle: {
+    title: "Periodization",
+    body: `Shape target reps, RPE, and deload volume across your plan without editing every exercise:
+
+• None — every slot uses its own configured sets, reps, and RPE.
+• Block — an ordered cycle of training weeks (e.g. Hypertrophy → Strength → Peaking → Deload) applied to all routines in that week.
+• DUP (Daily Undulating) — each routine owns its own Focus Profile (e.g. Heavy Day vs. Volume Day), with optional periodic deload weeks.
+
+Each focus comes with customizable reps and RPE, and individual exercises can opt in or out via Follow Plan Periodization.`,
   },
   c1rm: {
     title: "Training Max (c1RM)",
-    body: `Your "calculative 1RM" — the working anchor every prescription is built from. Prescribed weight = a matrix percentage of this number.
+    body: `Your "calculative 1RM" — the single working strength anchor every prescribed weight derives from (in total-load space).
 
-It moves deterministically: up by your set increment when you succeed, down after repeated regressions. It's intentionally separate from the estimated 1RM so a single great (or off) day doesn't whipsaw your programming.`,
+After a workout, the engine proposes c1RM updates on the summary sheet for you to confirm or skip. You can also edit, reset (−10%), or clear c1RM manually here at any time.`,
   },
   e1rm: {
     title: "Estimated 1RM (e1RM)",
@@ -97,13 +120,19 @@ A rough gauge of how much work you did. Useful for comparing sessions and tracki
   },
   percentageDrop: {
     title: "% Drop",
-    body: `How much lighter the back-off sets are relative to the top set, expressed as a percentage.
+    body: `How much lighter back-off sets are compared to your actual logged top set (in total-load space).
 
-For example, a 10% drop means back-off sets are prescribed at 90% of the top-set weight. The app rounds to your weight increment.`,
+For example, a 10% drop sets back-off weight to 90% of whatever top-set weight you actually log during the session — before the top set is logged, a provisional weight is shown.`,
   },
   backOffSets: {
     title: "Back-Off Sets",
-    body: `The number of lighter sets performed after the top set. These sets use the reduced weight defined by the % Drop and accumulate volume at a lower intensity to aid recovery and hypertrophy.`,
+    body: `The number of lighter sets performed after the top set. Back-off sets accumulate volume at a lower intensity and never block progression or trigger resets.`,
+  },
+  backOffReps: {
+    title: "Back-Off Reps",
+    body: `Explicit target reps for each back-off set.
+
+When Back-Off Reps matches Top Set Reps, plan periodization updates both together. Set a different number here to keep custom back-off reps independent of periodization.`,
   },
   backOffRpe: {
     title: "Back-Off RPE",

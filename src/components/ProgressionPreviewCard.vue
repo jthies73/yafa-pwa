@@ -14,8 +14,9 @@ import {
   type ChartOptions,
 } from "chart.js";
 import { Line } from "vue-chartjs";
-import type { RoutineExerciseConfig } from "../db/types";
-import { normalizeSlotConfig } from "../config/progression";
+import type { FocusProfile, RoutineExerciseConfig } from "../db/types";
+import { FOCUS_META } from "../config/periodization";
+import { applyFocusProfile } from "../engine/periodization";
 import {
   resolveRpeMatrix,
   roundToLoadable,
@@ -23,6 +24,7 @@ import {
 } from "../engine/matrix";
 import { deriveBackoffWeight } from "../engine/prescription";
 import { applyIncrement } from "../engine/state";
+import { useWeightUnit } from "../composables/useWeightUnit";
 
 ChartJS.register(
   LineController,
@@ -38,15 +40,23 @@ ChartJS.register(
 const props = defineProps<{
   config: RoutineExerciseConfig;
   c1rm?: number | null;
+  activeFocusProfile?: FocusProfile | null;
 }>();
+
+const { display, format, label: unitLabel } = useWeightUnit();
 
 const isOpen = ref(false);
 
 const previewC1rm = computed(() => props.c1rm ?? 100);
-const roundedC1rm = computed(() => roundToLoadable(previewC1rm.value));
 const isBenchmark = computed(() => props.c1rm == null);
 
-const cfg = computed(() => normalizeSlotConfig(props.config));
+const effective = computed(() =>
+  applyFocusProfile(props.config, props.activeFocusProfile ?? null),
+);
+
+const focusApplied = computed(
+  () => props.config.periodized && props.activeFocusProfile != null,
+);
 
 export interface SimulatedSession {
   sessionNum: number;
@@ -58,7 +68,7 @@ export interface SimulatedSession {
 }
 
 const forecast = computed<SimulatedSession[]>(() => {
-  const p = cfg.value;
+  const p = effective.value;
   const matrix = resolveRpeMatrix();
   let anchor = previewC1rm.value;
   const sessions: SimulatedSession[] = [];
@@ -66,43 +76,45 @@ const forecast = computed<SimulatedSession[]>(() => {
   const incLabel =
     p.incrementUnit === "percent"
       ? `+${p.weightIncrement}%`
-      : `+${p.weightIncrement}kg`;
+      : `+${format(p.weightIncrement, 1)}`;
 
   for (let i = 1; i <= 5; i++) {
-    const load = roundToLoadable(
+    const loadKg = roundToLoadable(
       weightFromE1rm(matrix, anchor, p.targetReps, p.targetRpe),
     );
+    const loadDisplay = display(loadKg, 1);
+
+    const triggerText = p.isDeload
+      ? "Deload week — reduced intensity/volume; no increment proposed"
+      : !p.drivesProgression
+        ? "Static slot — load tracks c1RM without proposing increments"
+        : p.setStructure === "topset_backoff"
+          ? `Hit Top Set @ RPE ≤ ${p.targetRpe} → propose ${incLabel} to c1RM`
+          : `Hit all sets @ RPE ≤ ${p.targetRpe} → propose ${incLabel} to c1RM`;
 
     if (p.setStructure === "topset_backoff") {
-      const backSets = p.backOffSets ?? 3;
-      const backReps = p.backOffReps ?? p.targetReps;
-      const drop = p.percentageDrop ?? 10;
-      const backLoad = deriveBackoffWeight(load, drop);
+      const backLoadKg = deriveBackoffWeight(loadKg, p.percentageDrop);
 
       sessions.push({
         sessionNum: i,
-        setsDescription: `Top: 1 × ${p.targetReps} @ ${load}kg (RPE ${p.targetRpe}) | Backoff: ${backSets} × ${backReps} @ ${backLoad}kg`,
-        loadValue: load,
+        setsDescription: `Top: 1 × ${p.targetReps} @ ${format(loadKg, 1)} (RPE ${p.targetRpe}) | Backoff: ${p.backOffSets} × ${p.backOffReps} @ ${format(backLoadKg, 1)}`,
+        loadValue: loadDisplay,
         repsValue: p.targetReps,
-        loadText: `${load} kg top`,
-        triggerText: p.drivesProgression
-          ? `Hit Top Set @ RPE ≤ ${p.targetRpe} → propose ${incLabel} to c1RM`
-          : `Static slot — load tracks c1RM without proposing increments`,
+        loadText: `${format(loadKg, 1)} top`,
+        triggerText,
       });
     } else {
       sessions.push({
         sessionNum: i,
         setsDescription: `${p.targetSets} sets × ${p.targetReps} reps @ RPE ${p.targetRpe}`,
-        loadValue: load,
+        loadValue: loadDisplay,
         repsValue: p.targetReps,
-        loadText: `${load} kg`,
-        triggerText: p.drivesProgression
-          ? `Hit all sets @ RPE ≤ ${p.targetRpe} → propose ${incLabel} to c1RM`
-          : `Static slot — load tracks c1RM without proposing increments`,
+        loadText: format(loadKg, 1),
+        triggerText,
       });
     }
 
-    if (p.drivesProgression) {
+    if (p.drivesProgression && !p.isDeload) {
       anchor = applyIncrement(anchor, p.weightIncrement, p.incrementUnit);
     }
   }
@@ -114,7 +126,7 @@ const chartData = computed<ChartData<"line">>(() => ({
   labels: forecast.value.map((s) => `S${s.sessionNum}`),
   datasets: [
     {
-      label: "Load (kg)",
+      label: `Load (${unitLabel.value})`,
       data: forecast.value.map((s) => s.loadValue),
       borderColor: "#1fc7b9",
       backgroundColor: "rgba(31, 199, 185, 0.12)",
@@ -155,8 +167,8 @@ const chartOptions = computed<ChartOptions<"line">>(() => ({
       intersect: false,
       callbacks: {
         label(ctx) {
-          if (ctx.dataset.label === "Load (kg)") {
-            return `Load: ${ctx.parsed.y} kg`;
+          if (ctx.datasetIndex === 0) {
+            return `Load: ${ctx.parsed.y} ${unitLabel.value}`;
           }
           return `Target Reps: ${ctx.parsed.y}`;
         },
@@ -175,7 +187,7 @@ const chartOptions = computed<ChartOptions<"line">>(() => ({
       ticks: { color: "#1fc7b9", font: { size: 10 } },
       title: {
         display: true,
-        text: "kg",
+        text: unitLabel.value,
         color: "#1fc7b9",
         font: { size: 10 },
       },
@@ -229,6 +241,16 @@ const chartOptions = computed<ChartOptions<"line">>(() => ({
 
       <div class="flex items-center gap-2 shrink-0">
         <span
+          v-if="focusApplied && activeFocusProfile"
+          class="px-2 py-0.5 rounded text-[10px] font-bold tracking-wide whitespace-nowrap"
+          :style="{
+            color: FOCUS_META[activeFocusProfile.focus].colorVar,
+            backgroundColor: `color-mix(in srgb, ${FOCUS_META[activeFocusProfile.focus].colorVar} 14%, transparent)`,
+          }"
+        >
+          {{ FOCUS_META[activeFocusProfile.focus].short }}
+        </span>
+        <span
           class="px-2 py-0.5 rounded text-[10px] font-semibold tracking-wide whitespace-nowrap"
           :class="
             isBenchmark
@@ -237,7 +259,9 @@ const chartOptions = computed<ChartOptions<"line">>(() => ({
           "
         >
           {{
-            isBenchmark ? "Sample Benchmark (100kg)" : `c1RM: ${roundedC1rm}kg`
+            isBenchmark
+              ? `Sample (${format(100, 0)})`
+              : `c1RM: ${format(previewC1rm, 1)}`
           }}
         </span>
         <svg

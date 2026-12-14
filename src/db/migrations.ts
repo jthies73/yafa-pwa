@@ -240,11 +240,17 @@ export function migratePlanRecord(record: AnyRecord): void {
   }
 
   if (record.routineFocuses && typeof record.routineFocuses === "object") {
-    const normalized: Record<string, FocusProfile> = {};
-    for (const [routineId, prof] of Object.entries(
+    const normalized: Record<string, FocusProfile[]> = {};
+    for (const [routineId, rawProf] of Object.entries(
       record.routineFocuses as AnyRecord,
     )) {
-      normalized[routineId] = migrateFocusProfile(prof);
+      if (Array.isArray(rawProf)) {
+        const list = rawProf.map(migrateFocusProfile);
+        if (list.length > 0) normalized[routineId] = list;
+      } else if (rawProf && typeof rawProf === "object") {
+        // v13 → v14: wrap single per-routine FocusProfile into a 1-element rotation.
+        normalized[routineId] = [migrateFocusProfile(rawProf)];
+      }
     }
     record.routineFocuses = normalized;
   }

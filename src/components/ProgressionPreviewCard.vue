@@ -14,7 +14,11 @@ import {
   type ChartOptions,
 } from "chart.js";
 import { Line } from "vue-chartjs";
-import type { FocusProfile, RoutineExerciseConfig } from "../db/types";
+import type {
+  FocusProfile,
+  RoutineExerciseConfig,
+  WorkingFocus,
+} from "../db/types";
 import { FOCUS_META } from "../config/periodization";
 import { applyFocusProfile } from "../engine/periodization";
 import {
@@ -41,6 +45,7 @@ const props = defineProps<{
   config: RoutineExerciseConfig;
   c1rm?: number | null;
   activeFocusProfile?: FocusProfile | null;
+  activeSourceFocus?: WorkingFocus | null;
 }>();
 
 const { display, format, label: unitLabel } = useWeightUnit();
@@ -51,7 +56,11 @@ const previewC1rm = computed(() => props.c1rm ?? 100);
 const isBenchmark = computed(() => props.c1rm == null);
 
 const effective = computed(() =>
-  applyFocusProfile(props.config, props.activeFocusProfile ?? null),
+  applyFocusProfile(
+    props.config,
+    props.activeFocusProfile ?? null,
+    props.activeSourceFocus,
+  ),
 );
 
 const focusApplied = computed(

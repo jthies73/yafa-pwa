@@ -42,6 +42,12 @@ export interface RoutineExerciseConfig {
   incrementUnit: WeightIncrementUnit;
   drivesProgression: boolean; // whether this slot proposes c1RM updates on finish
   periodized: boolean; // whether active plan periodization overrides reps/RPE
+  /**
+   * Optional per-focus rep overrides when `periodized === true` (e.g. Squat:
+   * { hypertrophy: 6, strength: 4, peaking: 2 } while plan defaults stay 10/5/2).
+   * Unset focuses fall back to the active FocusProfile's targetReps.
+   */
+  focusReps?: Partial<Record<WorkingFocus, number>>;
 }
 
 export interface RoutineExercise {
@@ -61,6 +67,8 @@ export type PeriodizationMode = "none" | "block" | "dup";
 
 export type PeriodizationFocus =
   "hypertrophy" | "strength" | "peaking" | "deload";
+
+export type WorkingFocus = Exclude<PeriodizationFocus, "deload">;
 
 export interface FocusProfile {
   focus: PeriodizationFocus;
@@ -84,7 +92,8 @@ export interface Plan {
     alignToMonday: boolean; // true: future week boundaries fall on Monday 00:00 local; false: exactly WEEK_MS after setAt
   };
   deloadEveryNWeeks?: number | null; // dup mode: e.g. 4 = 3 working + 1 deload; null = off
-  routineFocuses?: Record<string, FocusProfile>; // dup mode: per-routine FocusProfile keyed by routineId
+  routineFocuses?: Record<string, FocusProfile[]>; // dup mode: ordered repeating FocusProfile rotation per routine
+  dupRotationOverride?: Record<string, { focusIndex: number; setAt: number }>; // dup mode: optional manual "next session focus" anchor per routine
 }
 
 // ----------------------------------------------

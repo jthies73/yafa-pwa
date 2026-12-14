@@ -201,6 +201,18 @@ export class YafaDatabase extends Dexie {
           migratePlanRecord(p);
         });
     });
+
+    // v14: DUP per-routine Focus Profile rotations. Converts any v13 single-object
+    // Plan.routineFocuses[routineId] into a 1-element FocusProfile[] array so
+    // routines can undulate across multiple focuses session-to-session.
+    this.version(14).upgrade(async (tx) => {
+      await tx
+        .table("plans")
+        .toCollection()
+        .modify((p) => {
+          migratePlanRecord(p);
+        });
+    });
   }
 }
 

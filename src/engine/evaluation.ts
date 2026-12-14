@@ -277,6 +277,8 @@ export interface EvaluateWorkoutInput {
   states: Map<string, ProgressionState>;
   bodyweightKg: number | undefined;
   matrixFor?: (exerciseId: string) => RpeMatrix;
+  /** Completed start times for `routine.id` strictly prior to `workout.startTime` (DUP rotation). */
+  priorRoutineStartTimes?: number[];
 }
 
 /**
@@ -292,7 +294,12 @@ export function evaluateWorkoutPure(
   if (!routine) return [];
 
   const matrixFor = input.matrixFor ?? resolveRpeMatrix;
-  const { profile } = resolveFocusProfile(plan, routine.id, workout.startTime);
+  const { profile, sourceFocus } = resolveFocusProfile(
+    plan,
+    routine.id,
+    workout.startTime,
+    input.priorRoutineStartTimes,
+  );
 
   // Queue non-empty logged exercise entries by exerciseId in occurrence order so
   // duplicate slots in a routine each evaluate against their own logged sets.
@@ -320,7 +327,7 @@ export function evaluateWorkoutPure(
       initState(slot.exerciseId, workout.startTime);
     if (state.lastWorkoutId === workout.id) continue; // idempotency
 
-    const effective = applyFocusProfile(slot.config, profile);
+    const effective = applyFocusProfile(slot.config, profile, sourceFocus);
     if (!effective.drivesProgression) continue;
 
     const matrix = matrixFor(exercise.id);

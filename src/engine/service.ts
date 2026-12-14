@@ -7,6 +7,7 @@ import type {
   Plan,
   Routine,
   RoutineExerciseConfig,
+  WorkingFocus,
   Workout,
 } from "../db/types";
 import {
@@ -15,6 +16,7 @@ import {
   getProgressionState,
   getProgressionStates,
   getRoutine,
+  getRoutineWorkoutStartTimes,
   getWorkoutsBetween,
   putProgressionState,
 } from "../db/repository";
@@ -61,8 +63,11 @@ export interface ExercisePreview {
 export interface PeriodizationPosition {
   mode: PeriodizationMode;
   profile: FocusProfile;
+  sourceFocus: WorkingFocus | null;
   weekIndex: number | null; // 0-based within cycle (block or dup-with-deload)
   weekCount: number | null;
+  rotationIndex: number | null; // 0-based within DUP routine rotation
+  rotationCount: number | null;
   focus: PeriodizationFocus;
   isDeload: boolean;
   workoutsThisWeek: number;
@@ -91,6 +96,8 @@ async function resolveOwningPlan(routineId: string): Promise<Plan | undefined> {
 interface RoutineContext {
   plan: Plan | undefined;
   profile: FocusProfile | null;
+  sourceFocus: WorkingFocus | null;
+  priorRoutineStartTimes: number[];
   exercises: Map<string, Exercise>;
   bodyweight: number | undefined;
 }
@@ -100,6 +107,7 @@ async function routineContext(
   at: number,
   bodyweight: Promise<number | undefined>,
   extraExerciseIds: string[] = [],
+  excludeWorkoutId?: string,
 ): Promise<RoutineContext> {
   const slotIds = routine?.exercises.map((re) => re.exerciseId) ?? [];
   const [plan, exercises, resolvedBodyweight] = await Promise.all([
@@ -107,10 +115,21 @@ async function routineContext(
     getExercisesByIds([...slotIds, ...extraExerciseIds]),
     bodyweight,
   ]);
-  const resolved = resolveFocusProfile(plan, routine?.id, at);
+  const priorRoutineStartTimes =
+    plan?.periodizationMode === "dup" && routine
+      ? await getRoutineWorkoutStartTimes(routine.id, at, excludeWorkoutId)
+      : [];
+  const resolved = resolveFocusProfile(
+    plan,
+    routine?.id,
+    at,
+    priorRoutineStartTimes,
+  );
   return {
     plan,
     profile: resolved.profile,
+    sourceFocus: resolved.sourceFocus,
+    priorRoutineStartTimes,
     exercises,
     bodyweight: resolvedBodyweight,
   };
@@ -126,9 +145,15 @@ export async function periodizationPosition(
   plan: Plan | undefined,
   at: number,
   routineId?: string,
+  priorRoutineStartTimes?: number[],
 ): Promise<PeriodizationPosition | null> {
   if (!plan || plan.periodizationMode === "none") return null;
-  const resolved = resolveFocusProfile(plan, routineId, at);
+  const prior =
+    priorRoutineStartTimes ??
+    (plan.periodizationMode === "dup" && routineId
+      ? await getRoutineWorkoutStartTimes(routineId, at)
+      : []);
+  const resolved = resolveFocusProfile(plan, routineId, at, prior);
   if (!resolved.profile) return null;
 
   const { weekStartTs } = weekBoundary(plan, at);
@@ -137,8 +162,11 @@ export async function periodizationPosition(
   return {
     mode: resolved.mode,
     profile: resolved.profile,
+    sourceFocus: resolved.sourceFocus,
     weekIndex: resolved.weekIndex,
     weekCount: resolved.weekCount,
+    rotationIndex: resolved.rotationIndex,
+    rotationCount: resolved.rotationCount,
     focus: resolved.profile.focus,
     isDeload: resolved.isDeload,
     workoutsThisWeek: inWeek.filter((w) =>
@@ -163,7 +191,7 @@ export async function previewWorkout(
 
   const ctx = await routineContext(routine, at, currentBodyweight());
   const [position, states] = await Promise.all([
-    periodizationPosition(ctx.plan, at, routine.id),
+    periodizationPosition(ctx.plan, at, routine.id, ctx.priorRoutineStartTimes),
     getProgressionStates(routine.exercises.map((re) => re.exerciseId)),
   ]);
 
@@ -173,7 +201,11 @@ export async function previewWorkout(
     if (!exercise) continue;
 
     const state = states.get(re.exerciseId)!;
-    const effective = applyFocusProfile(re.config, ctx.profile);
+    const effective = applyFocusProfile(
+      re.config,
+      ctx.profile,
+      ctx.sourceFocus,
+    );
     const offsetKg = bodyweightOffsetKg(
       exercise.bodyweightFactor,
       ctx.bodyweight,
@@ -230,7 +262,11 @@ export async function prescribeWorkout(
     if (!exercise) return null;
 
     const state = states.get(re.exerciseId)!;
-    const effective = applyFocusProfile(re.config, ctx.profile);
+    const effective = applyFocusProfile(
+      re.config,
+      ctx.profile,
+      ctx.sourceFocus,
+    );
     return prescribeExercise({
       exerciseId: exercise.id,
       config: effective,
@@ -260,6 +296,7 @@ export async function evaluateWorkout(
     workout.startTime,
     bodyweightAt(workout.startTime),
     loggedIds,
+    workout.id,
   );
   const states = await getProgressionStates([
     ...routine.exercises.map((re) => re.exerciseId),
@@ -273,6 +310,7 @@ export async function evaluateWorkout(
     exercises: ctx.exercises,
     states,
     bodyweightKg: ctx.bodyweight,
+    priorRoutineStartTimes: ctx.priorRoutineStartTimes,
   });
 }
 

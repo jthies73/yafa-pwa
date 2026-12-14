@@ -46,9 +46,15 @@ Turn it off for accessories or secondary slots where you still want prescribed w
   },
   periodized: {
     title: "Follow Plan Periodization",
-    body: `When enabled, your plan's active Focus Profile (Block week or DUP routine focus) overrides this slot's target reps, target RPE, and deload volume.
+    body: `When enabled, your plan's active Focus Profile (Block week or DUP session rotation) sets this slot's target reps, target RPE, and deload volume.
 
-Turn it off for isolation or accessory work that should keep its own fixed reps, RPE, and set count across every week.`,
+Turn it off for isolation or accessory work that should keep its own fixed sets, reps, and RPE across every week.`,
+  },
+  focusReps: {
+    title: "Reps per Focus",
+    body: `By default, a periodized exercise uses the plan's Focus Profile target reps. Switch to Custom when a specific lift needs its own rep ranges per phase — for example, Squat at 6 / 4 / 2 while DB Press runs at 12 / 8 / 6.
+
+Leave any focus blank to fall back to the plan's default. Target RPE always follows the plan.`,
   },
   mesocycle: {
     title: "Periodization",
@@ -56,9 +62,9 @@ Turn it off for isolation or accessory work that should keep its own fixed reps,
 
 • None — every slot uses its own configured sets, reps, and RPE.
 • Block — an ordered cycle of training weeks (e.g. Hypertrophy → Strength → Peaking → Deload) applied to all routines in that week.
-• DUP (Daily Undulating) — each routine owns its own Focus Profile (e.g. Heavy Day vs. Volume Day), with optional periodic deload weeks.
+• DUP (Daily Undulating) — each routine rotates through its own ordered list of Focus Profiles across consecutive sessions (e.g. Hypertrophy → Strength → Peaking), with optional periodic deload weeks.
 
-Each focus comes with customizable reps and RPE, and individual exercises can opt in or out via Follow Plan Periodization.`,
+Individual exercises can opt in or out via Follow Plan Periodization, and optionally set custom rep targets per focus.`,
   },
   c1rm: {
     title: "Training Max (c1RM)",

@@ -151,11 +151,20 @@ const c1rmLine = (e: ExercisePreview): string =>
 const periodizationCycleLabel = computed<string | null>(() => {
   const p = preview.value?.periodization;
   if (!p) return null;
-  const mode = MODE_LABELS[p.mode];
-  if (p.weekIndex != null && p.weekCount != null) {
-    return `${mode} · Week ${p.weekIndex + 1} of ${p.weekCount}`;
+  const parts: string[] = [MODE_LABELS[p.mode]];
+  if (
+    p.mode === "dup" &&
+    !p.isDeload &&
+    p.rotationIndex != null &&
+    p.rotationCount != null &&
+    p.rotationCount > 1
+  ) {
+    parts.push(`Session ${p.rotationIndex + 1} of ${p.rotationCount}`);
   }
-  return mode;
+  if (p.weekIndex != null && p.weekCount != null) {
+    parts.push(`Week ${p.weekIndex + 1} of ${p.weekCount}`);
+  }
+  return parts.join(" · ");
 });
 
 const focusProfileSummary = computed<string | null>(() => {

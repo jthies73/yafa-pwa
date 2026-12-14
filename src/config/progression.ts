@@ -1,4 +1,9 @@
-import type { RoutineExerciseConfig, SetStructure } from "../db/types";
+import type {
+  RoutineExerciseConfig,
+  SetStructure,
+  WorkingFocus,
+} from "../db/types";
+import { WORKING_FOCUS_ORDER } from "./periodization";
 
 // Single source of truth for routine-slot config defaults and normalization.
 
@@ -38,6 +43,23 @@ export function defaultSlotConfig(
   return { ...base, ...overrides, setStructure };
 }
 
+/** Clean a per-focus rep override map, returning undefined when empty. */
+export function sanitizeFocusReps(
+  raw?: Partial<Record<WorkingFocus, number>>,
+): Partial<Record<WorkingFocus, number>> | undefined {
+  if (!raw || typeof raw !== "object") return undefined;
+  const clean: Partial<Record<WorkingFocus, number>> = {};
+  let hasAny = false;
+  for (const focus of WORKING_FOCUS_ORDER) {
+    const val = raw[focus];
+    if (typeof val === "number" && Number.isFinite(val) && val >= 1) {
+      clean[focus] = Math.round(val);
+      hasAny = true;
+    }
+  }
+  return hasAny ? clean : undefined;
+}
+
 /**
  * Fill any missing fields on a stored RoutineExerciseConfig from defaults
  * (saved values always win). Explicit `undefined` keys are ignored.
@@ -57,6 +79,7 @@ export function normalizeSlotConfig(
   const drivesProgression =
     saved?.drivesProgression ?? DEFAULT_SLOT_CONFIG.drivesProgression;
   const periodized = saved?.periodized ?? DEFAULT_SLOT_CONFIG.periodized;
+  const focusReps = sanitizeFocusReps(saved?.focusReps);
 
   const base: RoutineExerciseConfig = {
     setStructure: structure,
@@ -67,6 +90,7 @@ export function normalizeSlotConfig(
     incrementUnit,
     drivesProgression,
     periodized,
+    ...(focusReps ? { focusReps } : {}),
   };
 
   if (structure === "topset_backoff") {

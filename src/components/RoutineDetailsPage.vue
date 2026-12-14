@@ -10,10 +10,12 @@ import type {
   PeriodizationMode,
   RoutineExercise,
   RoutineExerciseConfig,
+  WorkingFocus,
 } from "../db/types";
 import { useSortableList } from "../composables/useSortableList";
 import { FOCUS_META, formatFocusProfile } from "../config/periodization";
 import {
+  applyFocusProfile,
   resolveFocusProfile,
   type ResolvedPeriodization,
 } from "../engine/periodization";
@@ -22,6 +24,7 @@ import {
   deleteRoutine,
   createExercise,
   getExercisesByIds,
+  getRoutineWorkoutStartTimes,
   updateExerciseNotes,
   type RoutineInput,
   type ExerciseInput,
@@ -43,6 +46,7 @@ const exercisesMap = ref<Record<string, Exercise>>({});
 const periodizationEnabled = ref(false);
 const planPeriodizationMode = ref<PeriodizationMode>("none");
 const activePeriodization = ref<ResolvedPeriodization | null>(null);
+const planFocusDefaults = ref<Partial<Record<WorkingFocus, number>>>({});
 const loading = ref(true);
 let subscription: { unsubscribe(): void } | undefined;
 
@@ -59,9 +63,30 @@ onMounted(() => {
       plans.find((p) => p.active && p.routineIds.includes(r.id)) ??
       plans.find((p) => p.routineIds.includes(r.id));
     const mode: PeriodizationMode = owningPlan?.periodizationMode ?? "none";
+    const now = Date.now();
+    const prior =
+      mode === "dup" ? await getRoutineWorkoutStartTimes(r.id, now) : [];
     const resolved = owningPlan
-      ? resolveFocusProfile(owningPlan, r.id, Date.now())
+      ? resolveFocusProfile(owningPlan, r.id, now, prior)
       : null;
+
+    // Collect the plan's configured reps per working focus as placeholders.
+    const focusDefaults: Partial<Record<WorkingFocus, number>> = {};
+    const sourceProfiles: FocusProfile[] =
+      mode === "block"
+        ? (owningPlan?.mesocycle ?? [])
+        : mode === "dup"
+          ? (owningPlan?.routineFocuses?.[r.id] ?? [])
+          : [];
+    for (const prof of sourceProfiles) {
+      if (
+        prof.focus !== "deload" &&
+        prof.targetReps != null &&
+        focusDefaults[prof.focus] == null
+      ) {
+        focusDefaults[prof.focus] = prof.targetReps;
+      }
+    }
 
     return {
       routine: r,
@@ -69,6 +94,7 @@ onMounted(() => {
       periodizationEnabled: mode !== "none",
       planPeriodizationMode: mode,
       activePeriodization: resolved,
+      planFocusDefaults: focusDefaults,
     };
   }).subscribe({
     next: (result) => {
@@ -79,6 +105,7 @@ onMounted(() => {
         periodizationEnabled.value = result.periodizationEnabled;
         planPeriodizationMode.value = result.planPeriodizationMode;
         activePeriodization.value = result.activePeriodization;
+        planFocusDefaults.value = result.planFocusDefaults;
       }
     },
     error: (err) => {
@@ -283,6 +310,9 @@ useSortableList(exerciseListEl, {
 const activeFocusProfile = computed<FocusProfile | null>(
   () => activePeriodization.value?.profile ?? null,
 );
+const activeSourceFocus = computed<WorkingFocus | null>(
+  () => activePeriodization.value?.sourceFocus ?? null,
+);
 
 const getProgressionLabel = (config?: RoutineExerciseConfig) => {
   if (!config) return "Not configured";
@@ -293,15 +323,35 @@ const getProgressionLabel = (config?: RoutineExerciseConfig) => {
   ];
   if (!config.drivesProgression) parts.push("Static");
   if (periodizationEnabled.value && !config.periodized) parts.push("Fixed");
+  if (periodizationEnabled.value && config.periodized && config.focusReps) {
+    parts.push("Custom reps");
+  }
   return parts.join(" · ");
 };
 
 const getSummary = (config?: RoutineExerciseConfig) => {
   if (!config) return "—";
+  const eff =
+    periodizationEnabled.value && config.periodized && activeFocusProfile.value
+      ? applyFocusProfile(
+          config,
+          activeFocusProfile.value,
+          activeSourceFocus.value,
+        )
+      : null;
   if (config.setStructure === "topset_backoff") {
-    return `1×${config.targetReps} + ${config.backOffSets ?? 3}×${config.backOffReps ?? config.targetReps} @ ${config.targetRpe}`;
+    const reps = eff ? eff.targetReps : config.targetReps;
+    const backOffs = eff ? eff.backOffSets : (config.backOffSets ?? 3);
+    const backOffReps = eff
+      ? eff.backOffReps
+      : (config.backOffReps ?? config.targetReps);
+    const rpe = eff ? eff.targetRpe : config.targetRpe;
+    return `1×${reps} + ${backOffs}×${backOffReps} @ ${rpe}`;
   }
-  return `${config.targetSets} × ${config.targetReps} @ ${config.targetRpe}`;
+  const sets = eff ? eff.targetSets : config.targetSets;
+  const reps = eff ? eff.targetReps : config.targetReps;
+  const rpe = eff ? eff.targetRpe : config.targetRpe;
+  return `${sets} × ${reps} @ ${rpe}`;
 };
 </script>
 
@@ -357,22 +407,41 @@ const getSummary = (config?: RoutineExerciseConfig) => {
               </span>
             </span>
             <span
-              v-if="
+              v-if="planPeriodizationMode === 'dup'"
+              class="font-mono text-xs text-text-light dark:text-text-dark opacity-60"
+            >
+              DUP<template
+                v-if="
+                  !activePeriodization.isDeload &&
+                  activePeriodization.rotationIndex != null &&
+                  activePeriodization.rotationCount != null &&
+                  activePeriodization.rotationCount > 1
+                "
+              >
+                · Session {{ activePeriodization.rotationIndex + 1 }}/{{
+                  activePeriodization.rotationCount
+                }}</template
+              ><template
+                v-if="
+                  activePeriodization.weekIndex != null &&
+                  activePeriodization.weekCount != null
+                "
+              >
+                · Week {{ activePeriodization.weekIndex + 1 }}/{{
+                  activePeriodization.weekCount
+                }}</template
+              >
+            </span>
+            <span
+              v-else-if="
                 activePeriodization.weekIndex != null &&
                 activePeriodization.weekCount != null
               "
               class="font-mono text-xs text-text-light dark:text-text-dark opacity-60"
             >
-              {{ planPeriodizationMode === "dup" ? "DUP" : "Block" }} · Week
-              {{ activePeriodization.weekIndex + 1 }}/{{
+              Block · Week {{ activePeriodization.weekIndex + 1 }}/{{
                 activePeriodization.weekCount
               }}
-            </span>
-            <span
-              v-else-if="planPeriodizationMode === 'dup'"
-              class="font-mono text-xs text-text-light dark:text-text-dark opacity-60"
-            >
-              DUP
             </span>
           </div>
         </div>
@@ -591,6 +660,8 @@ const getSummary = (config?: RoutineExerciseConfig) => {
     :initial-notes="exercisesMap[configExerciseId]?.notes"
     :periodization-enabled="periodizationEnabled"
     :active-focus-profile="activeFocusProfile"
+    :active-source-focus="activeSourceFocus"
+    :plan-focus-defaults="planFocusDefaults"
     @save="handleSaveConfig"
     @save-notes="handleSaveNotes"
     @remove="handleRemoveExercise"

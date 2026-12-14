@@ -45,12 +45,18 @@ function prescribeRoutine(
   states: Map<string, ProgressionState>,
   at: number,
   bodyweightKg?: number,
+  priorRoutineStartTimes: number[] = [],
 ): ExercisePrescription[] {
-  const { profile } = resolveFocusProfile(plan, routine.id, at);
+  const { profile, sourceFocus } = resolveFocusProfile(
+    plan,
+    routine.id,
+    at,
+    priorRoutineStartTimes,
+  );
   return routine.exercises.map((slot) => {
     const ex = exercises.get(slot.exerciseId)!;
     const st = states.get(slot.exerciseId) ?? initState(slot.exerciseId, at);
-    const eff = applyFocusProfile(slot.config, profile);
+    const eff = applyFocusProfile(slot.config, profile, sourceFocus);
     return prescribeExercise({
       exerciseId: ex.id,
       config: eff,
@@ -285,12 +291,14 @@ describe("full workout engine loop", () => {
       periodizationMode: "dup",
       deloadEveryNWeeks: 4,
       routineFocuses: {
-        "r-pull": {
-          focus: "strength",
-          targetReps: 5,
-          targetRpe: 8.5,
-          setMultiplier: 1.0,
-        },
+        "r-pull": [
+          {
+            focus: "strength",
+            targetReps: 5,
+            targetRpe: 8.5,
+            setMultiplier: 1.0,
+          },
+        ],
       },
     };
 

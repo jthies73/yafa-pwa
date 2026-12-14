@@ -189,6 +189,43 @@ describe("v13 migration helpers", () => {
     expect(plainPlan.periodizationMode).toBe("none");
     expect(plainPlan.deloadEveryNWeeks).toBeNull();
     expect(plainPlan.mesocycle).toBeUndefined();
+
+    // v13 → v14: single per-routine FocusProfile wraps into a 1-element rotation array
+    const v13DupPlan: Record<string, unknown> = {
+      id: "p3",
+      name: "DUP Plan",
+      routineIds: ["r1"],
+      active: false,
+      created_at: 100,
+      periodizationMode: "dup",
+      deloadEveryNWeeks: 4,
+      routineFocuses: {
+        r1: { focus: "strength", targetReps: 5, targetRpe: 8.5 },
+      },
+    };
+    migratePlanRecord(v13DupPlan);
+    expect(v13DupPlan.routineFocuses).toEqual({
+      r1: [
+        {
+          focus: "strength",
+          targetReps: 5,
+          targetRpe: 8.5,
+          setMultiplier: 1.0,
+        },
+      ],
+    });
+    // Idempotent on already-migrated array
+    migratePlanRecord(v13DupPlan);
+    expect(v13DupPlan.routineFocuses).toEqual({
+      r1: [
+        {
+          focus: "strength",
+          targetReps: 5,
+          targetRpe: 8.5,
+          setMultiplier: 1.0,
+        },
+      ],
+    });
   });
 
   it("is strictly idempotent across repeated runs and backup normalization", () => {

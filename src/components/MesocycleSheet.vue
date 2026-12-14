@@ -9,6 +9,7 @@ import type {
 import type { PlanPeriodizationInput } from "../db/repository";
 import {
   defaultFocusProfile,
+  DUP_ROTATION_PRESETS,
   FOCUS_META,
   formatFocusProfile,
   MESOCYCLE_PRESETS,
@@ -25,6 +26,8 @@ const props = defineProps<{
   isEditing: boolean;
   plan?: Plan | null;
   routines?: Routine[];
+  /** Live computed next rotation index per routine (DUP mode). */
+  dupNextIndices?: Record<string, number>;
 }>();
 
 const open = defineModel<boolean>("open", { required: true });
@@ -39,7 +42,9 @@ const emit = defineEmits<{
 
 const mode = ref<PeriodizationMode>("none");
 const weeks = ref<FocusProfile[]>([]);
-const routineFocuses = ref<Record<string, FocusProfile>>({});
+const routineFocuses = ref<Record<string, FocusProfile[]>>({});
+const dupSelectedIdx = ref<Record<string, number>>({});
+const dupOverrideDirty = ref<Record<string, boolean>>({});
 const deloadEnabled = ref(false);
 const deloadEveryNWeeks = ref(4);
 
@@ -51,13 +56,18 @@ const weekOverride = ref<{
 const overrideDirty = ref(false);
 
 const ensureRoutineFocuses = () => {
-  const next: Record<string, FocusProfile> = { ...routineFocuses.value };
+  const next: Record<string, FocusProfile[]> = { ...routineFocuses.value };
+  const nextIdx: Record<string, number> = { ...dupSelectedIdx.value };
   for (const r of props.routines ?? []) {
-    if (!next[r.id]) {
-      next[r.id] = defaultFocusProfile("hypertrophy");
+    if (!next[r.id]?.length) {
+      next[r.id] = DUP_ROTATION_PRESETS[0].profiles.map((p) => ({ ...p }));
+      nextIdx[r.id] = 0;
+    } else if (nextIdx[r.id] == null) {
+      nextIdx[r.id] = (props.dupNextIndices?.[r.id] ?? 0) % next[r.id].length;
     }
   }
   routineFocuses.value = next;
+  dupSelectedIdx.value = nextIdx;
 };
 
 // Reset local draft state whenever the sheet opens.
@@ -69,13 +79,20 @@ watch(
     mode.value = p?.periodizationMode ?? "none";
     weeks.value = (p?.mesocycle ?? []).map((w) => ({ ...w }));
 
-    const focuses: Record<string, FocusProfile> = {};
+    const focuses: Record<string, FocusProfile[]> = {};
+    const nextIdx: Record<string, number> = {};
     if (p?.routineFocuses) {
-      for (const [rid, prof] of Object.entries(p.routineFocuses)) {
-        focuses[rid] = { ...prof };
+      for (const [rid, profs] of Object.entries(p.routineFocuses)) {
+        const list = Array.isArray(profs) ? profs : [profs];
+        if (list.length > 0) {
+          focuses[rid] = list.map((prof) => ({ ...prof }));
+          nextIdx[rid] = (props.dupNextIndices?.[rid] ?? 0) % list.length;
+        }
       }
     }
     routineFocuses.value = focuses;
+    dupSelectedIdx.value = nextIdx;
+    dupOverrideDirty.value = {};
     if (mode.value === "dup") {
       ensureRoutineFocuses();
     }
@@ -180,11 +197,64 @@ const applyPreset = (preset: (typeof MESOCYCLE_PRESETS)[number]) => {
   weeks.value = preset.weeks.map((w) => ({ ...w }));
 };
 
-const updateRoutineFocus = (routineId: string, next: FocusProfile) => {
+// --- DUP per-routine rotation helpers ---
+
+const rotationOf = (routineId: string): FocusProfile[] =>
+  routineFocuses.value[routineId] ?? [];
+
+const nextFocusIndexOf = (routineId: string): number => {
+  const len = rotationOf(routineId).length;
+  if (len <= 0) return 0;
+  return (dupSelectedIdx.value[routineId] ?? 0) % len;
+};
+
+const selectNextSessionFocus = (routineId: string, idx: number) => {
+  dupSelectedIdx.value = { ...dupSelectedIdx.value, [routineId]: idx };
+  dupOverrideDirty.value = { ...dupOverrideDirty.value, [routineId]: true };
+};
+
+const updateRoutineStep = (
+  routineId: string,
+  stepIdx: number,
+  next: FocusProfile,
+) => {
+  const list = rotationOf(routineId).slice();
+  list[stepIdx] = next;
+  routineFocuses.value = { ...routineFocuses.value, [routineId]: list };
+};
+
+const addRoutineStep = (routineId: string) => {
+  const list = rotationOf(routineId).slice();
+  const last = list[list.length - 1]?.focus;
+  const nextFocus =
+    last === "hypertrophy"
+      ? "strength"
+      : last === "strength"
+        ? "peaking"
+        : "hypertrophy";
+  list.push(defaultFocusProfile(nextFocus));
+  routineFocuses.value = { ...routineFocuses.value, [routineId]: list };
+};
+
+const removeRoutineStep = (routineId: string, stepIdx: number) => {
+  const list = rotationOf(routineId).slice();
+  if (list.length <= 1) return;
+  list.splice(stepIdx, 1);
+  routineFocuses.value = { ...routineFocuses.value, [routineId]: list };
+  if (nextFocusIndexOf(routineId) >= list.length) {
+    selectNextSessionFocus(routineId, 0);
+  }
+};
+
+const applyDupPreset = (
+  routineId: string,
+  preset: (typeof DUP_ROTATION_PRESETS)[number],
+) => {
   routineFocuses.value = {
     ...routineFocuses.value,
-    [routineId]: next,
+    [routineId]: preset.profiles.map((p) => ({ ...p })),
   };
+  selectNextSessionFocus(routineId, 0);
 };
 
 const deloadCaption = computed(() => {
@@ -227,19 +297,42 @@ const save = () => {
   }
 
   // DUP mode
-  const cleanFocuses: Record<string, FocusProfile> = {};
+  const now = Date.now();
+  const cleanFocuses: Record<string, FocusProfile[]> = {};
+  const cleanRotationOverrides: NonNullable<Plan["dupRotationOverride"]> = {};
+  let hasRotationOverride = false;
+
   for (const r of props.routines ?? []) {
-    const prof =
-      routineFocuses.value[r.id] ?? defaultFocusProfile("hypertrophy");
-    cleanFocuses[r.id] = sanitizeFocusProfile(prof);
+    const rawList = routineFocuses.value[r.id];
+    const list =
+      rawList && rawList.length > 0
+        ? rawList.map(sanitizeFocusProfile)
+        : DUP_ROTATION_PRESETS[0].profiles.map((p) => ({ ...p }));
+    cleanFocuses[r.id] = list;
+
+    if (dupOverrideDirty.value[r.id]) {
+      cleanRotationOverrides[r.id] = {
+        focusIndex: (dupSelectedIdx.value[r.id] ?? 0) % list.length,
+        setAt: now,
+      };
+      hasRotationOverride = true;
+    } else if (props.plan?.dupRotationOverride?.[r.id]) {
+      const existing = props.plan.dupRotationOverride[r.id];
+      cleanRotationOverrides[r.id] = {
+        focusIndex: existing.focusIndex % list.length,
+        setAt: existing.setAt,
+      };
+      hasRotationOverride = true;
+    }
   }
+
   const interval = deloadEnabled.value ? clampedDeloadInterval.value : null;
   const nextOverride =
     interval != null
       ? overrideDirty.value
         ? {
             weekIndex: weekOverride.value.weekIndex,
-            setAt: Date.now(),
+            setAt: now,
             alignToMonday: weekOverride.value.alignToMonday,
           }
         : props.plan?.mesocycleWeekOverride
@@ -250,6 +343,9 @@ const save = () => {
     {
       periodizationMode: "dup",
       routineFocuses: cleanFocuses,
+      dupRotationOverride: hasRotationOverride
+        ? cleanRotationOverrides
+        : undefined,
       deloadEveryNWeeks: interval,
     },
     nextOverride,
@@ -305,7 +401,7 @@ const save = () => {
         >
           Every exercise slot uses its own configured sets, reps, and target
           RPE. Switch to Block or DUP above to apply Focus Profiles across weeks
-          or routines.
+          or sessions.
         </p>
       </div>
 
@@ -499,15 +595,20 @@ const save = () => {
         </div>
       </template>
 
-      <!-- Mode C: DUP (Daily Undulating Periodization) -->
+      <!-- Mode C: DUP (Daily Undulating Periodization — per-routine session rotations) -->
       <template v-else>
-        <!-- Per-routine focus profiles -->
+        <!-- Per-routine focus rotations -->
         <div class="flex flex-col gap-2">
           <div class="flex items-center justify-between gap-2">
             <span
               class="text-xs font-bold uppercase tracking-wider text-text-light dark:text-text-dark opacity-60"
             >
-              Routine Focus Profiles
+              Routine Focus Rotations
+            </span>
+            <span
+              class="text-xs text-text-light dark:text-text-dark opacity-50"
+            >
+              Tap S# to set next session
             </span>
           </div>
 
@@ -515,36 +616,113 @@ const save = () => {
             v-if="!routines?.length"
             class="rounded-xl border border-dashed border-border-light dark:border-border-dark p-5 text-center text-xs text-text-light dark:text-text-dark opacity-65"
           >
-            Add routines to this plan to assign each day its own Focus Profile.
+            Add routines to this plan to set up each routine's undulating focus
+            rotation.
           </div>
 
-          <div v-else class="flex flex-col gap-2.5">
+          <div v-else class="flex flex-col gap-3">
             <div
               v-for="routine in routines"
               :key="routine.id"
-              class="flex flex-col gap-2.5 rounded-xl border border-border-light dark:border-border-dark bg-surface-light dark:bg-surface-dark p-3"
+              class="flex flex-col gap-3 rounded-xl border border-border-light dark:border-border-dark bg-surface-light dark:bg-surface-dark p-3.5"
             >
-              <div class="flex items-center justify-between gap-2">
+              <!-- Routine header + quick presets -->
+              <div class="flex flex-wrap items-center justify-between gap-2">
                 <span
                   class="truncate text-sm font-bold text-text-h-light dark:text-text-h-dark"
                 >
                   {{ routine.name }}
                 </span>
-                <span
-                  v-if="routineFocuses[routine.id]"
-                  class="shrink-0 font-mono text-xs text-text-light dark:text-text-dark opacity-70"
-                >
-                  {{ formatFocusProfile(routineFocuses[routine.id], true) }}
-                </span>
+                <div class="flex items-center gap-1.5 shrink-0">
+                  <button
+                    v-for="preset in DUP_ROTATION_PRESETS"
+                    :key="preset.name"
+                    type="button"
+                    class="rounded-md border border-border-light dark:border-border-dark px-2 py-1 text-[10px] font-semibold text-text-light dark:text-text-dark opacity-75 transition-colors duration-150 hover:border-accent/50 hover:text-accent hover:opacity-100 cursor-pointer"
+                    @click="applyDupPreset(routine.id, preset)"
+                  >
+                    {{ preset.name }}
+                  </button>
+                </div>
               </div>
 
-              <FocusProfileEditor
-                :profile="
-                  routineFocuses[routine.id] ??
-                  defaultFocusProfile('hypertrophy')
-                "
-                @update:profile="updateRoutineFocus(routine.id, $event)"
-              />
+              <!-- Ordered session rotation steps -->
+              <div class="flex flex-col gap-2">
+                <div
+                  v-for="(step, sIdx) in rotationOf(routine.id)"
+                  :key="sIdx"
+                  class="flex flex-col gap-2 rounded-lg border border-border-light dark:border-border-dark bg-bg-light/60 dark:bg-bg-dark/40 p-2.5"
+                >
+                  <div class="flex items-center gap-2">
+                    <button
+                      type="button"
+                      class="w-8 shrink-0 rounded-md py-1 px-1.5 text-center font-mono text-xs font-bold transition-colors duration-150 cursor-pointer"
+                      :class="
+                        nextFocusIndexOf(routine.id) === sIdx
+                          ? 'bg-accent text-bg-dark'
+                          : 'border border-border-light dark:border-border-dark text-text-light dark:text-text-dark opacity-60 hover:opacity-100'
+                      "
+                      title="Set as next session focus"
+                      @click="selectNextSessionFocus(routine.id, sIdx)"
+                    >
+                      S{{ sIdx + 1 }}
+                    </button>
+
+                    <span
+                      class="flex-1 truncate text-xs font-semibold text-text-h-light dark:text-text-h-dark"
+                    >
+                      {{ FOCUS_META[step.focus].label }}
+                      <span
+                        class="ml-1 font-mono font-normal text-text-light dark:text-text-dark opacity-70"
+                      >
+                        · {{ formatFocusProfile(step, true) }}
+                      </span>
+                    </span>
+
+                    <button
+                      v-if="rotationOf(routine.id).length > 1"
+                      type="button"
+                      class="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-text-light dark:text-text-dark opacity-40 transition-colors duration-150 hover:text-red-500 hover:opacity-100 dark:hover:text-red-400 cursor-pointer"
+                      title="Remove focus step"
+                      @click="removeRoutineStep(routine.id, sIdx)"
+                    >
+                      <svg
+                        xmlns="http://www.w3.org/2000/svg"
+                        width="14"
+                        height="14"
+                        viewBox="0 0 24 24"
+                        fill="none"
+                        stroke="currentColor"
+                        stroke-width="2"
+                        stroke-linecap="round"
+                        stroke-linejoin="round"
+                      >
+                        <polyline points="3 6 5 6 21 6" />
+                        <path
+                          d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"
+                        />
+                        <path d="M10 11v6M14 11v6" />
+                        <path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2" />
+                      </svg>
+                    </button>
+                  </div>
+
+                  <FocusProfileEditor
+                    :profile="step"
+                    @update:profile="
+                      updateRoutineStep(routine.id, sIdx, $event)
+                    "
+                  />
+                </div>
+              </div>
+
+              <button
+                type="button"
+                class="w-full rounded-lg border border-dashed border-border-light dark:border-border-dark py-2 text-[11px] font-bold uppercase tracking-wider text-text-light dark:text-text-dark opacity-60 transition-colors duration-150 hover:border-accent/50 hover:text-accent hover:opacity-100 cursor-pointer"
+                @click="addRoutineStep(routine.id)"
+              >
+                + Add session focus
+              </button>
             </div>
           </div>
         </div>

@@ -47,7 +47,8 @@ export interface PlanPeriodizationInput {
   periodizationMode: PeriodizationMode;
   mesocycle?: FocusProfile[];
   deloadEveryNWeeks?: number | null;
-  routineFocuses?: Record<string, FocusProfile>;
+  routineFocuses?: Record<string, FocusProfile[]>;
+  dupRotationOverride?: Plan["dupRotationOverride"];
 }
 
 export interface RoutineInput {
@@ -117,11 +118,24 @@ export async function setPlanPeriodization(
       ? input.mesocycle.map(toPlainFocusProfile)
       : undefined;
 
-  let routineFocuses: Record<string, FocusProfile> | undefined;
+  let routineFocuses: Record<string, FocusProfile[]> | undefined;
   if (input.periodizationMode === "dup" && input.routineFocuses) {
     routineFocuses = {};
-    for (const [rid, prof] of Object.entries(input.routineFocuses)) {
-      routineFocuses[rid] = toPlainFocusProfile(prof);
+    for (const [rid, profs] of Object.entries(input.routineFocuses)) {
+      if (Array.isArray(profs) && profs.length > 0) {
+        routineFocuses[rid] = profs.map(toPlainFocusProfile);
+      }
+    }
+  }
+
+  let dupRotationOverride: Plan["dupRotationOverride"];
+  if (input.periodizationMode === "dup" && input.dupRotationOverride) {
+    dupRotationOverride = {};
+    for (const [rid, ov] of Object.entries(input.dupRotationOverride)) {
+      dupRotationOverride[rid] = {
+        focusIndex: ov.focusIndex,
+        setAt: ov.setAt,
+      };
     }
   }
 
@@ -133,6 +147,7 @@ export async function setPlanPeriodization(
         ? (input.deloadEveryNWeeks ?? null)
         : null,
     routineFocuses,
+    dupRotationOverride,
   });
 }
 
@@ -268,12 +283,19 @@ export async function deleteRoutine(id: string): Promise<void> {
     for (const p of plans) {
       const hasRef = p.routineIds.includes(id);
       const hasFocus = p.routineFocuses != null && id in p.routineFocuses;
-      if (hasRef || hasFocus) {
+      const hasOverride =
+        p.dupRotationOverride != null && id in p.dupRotationOverride;
+      if (hasRef || hasFocus || hasOverride) {
         const nextFocuses = hasFocus ? { ...p.routineFocuses } : undefined;
         if (nextFocuses) delete nextFocuses[id];
+        const nextOverrides = hasOverride
+          ? { ...p.dupRotationOverride }
+          : undefined;
+        if (nextOverrides) delete nextOverrides[id];
         await db.plans.update(p.id, {
           routineIds: p.routineIds.filter((rid) => rid !== id),
           ...(hasFocus ? { routineFocuses: nextFocuses } : {}),
+          ...(hasOverride ? { dupRotationOverride: nextOverrides } : {}),
         });
       }
     }
@@ -424,6 +446,26 @@ export async function getWorkoutsBetween(
   to: number,
 ): Promise<Workout[]> {
   return db.workouts.where("startTime").between(from, to).toArray();
+}
+
+/**
+ * Start times of completed workouts for a given routine strictly before `before`
+ * (optionally excluding `excludeWorkoutId`), used to resolve DUP focus rotation.
+ */
+export async function getRoutineWorkoutStartTimes(
+  routineId: string,
+  before: number,
+  excludeWorkoutId?: string,
+): Promise<number[]> {
+  const rows = await db.workouts.where("routineId").equals(routineId).toArray();
+  return rows
+    .filter(
+      (w) =>
+        w.id !== excludeWorkoutId &&
+        w.startTime < before &&
+        w.exercises.length > 0,
+    )
+    .map((w) => w.startTime);
 }
 
 /** Removes a logged session. Nothing references a workout, so no cascade. */

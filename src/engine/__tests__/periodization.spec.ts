@@ -2,7 +2,7 @@ import { describe, it, expect } from "vitest";
 import type { FocusProfile, Plan } from "../../db/types";
 import { defaultFocusProfile } from "../../config/periodization";
 import { defaultSlotConfig } from "../../config/progression";
-import { WEEK_MS } from "../constants";
+import { DAY_MS, WEEK_MS } from "../constants";
 import {
   absoluteWeekIndex,
   applyFocusProfile,
@@ -71,8 +71,11 @@ describe("resolveFocusProfile", () => {
     expect(resolveFocusProfile(p, "r1", 0)).toEqual({
       mode: "none",
       profile: null,
+      sourceFocus: null,
       weekIndex: null,
       weekCount: null,
+      rotationIndex: null,
+      rotationCount: null,
       isDeload: false,
     });
   });
@@ -99,17 +102,20 @@ describe("resolveFocusProfile", () => {
     expect(resolveFocusProfile(p, "r1", 0)).toMatchObject({
       mode: "block",
       profile: w0,
+      sourceFocus: "strength",
       weekIndex: 0,
       weekCount: 3,
       isDeload: false,
     });
     expect(resolveFocusProfile(p, "r1", WEEK_MS)).toMatchObject({
       profile: w1,
+      sourceFocus: "strength",
       weekIndex: 1,
       isDeload: false,
     });
     expect(resolveFocusProfile(p, "r1", 2 * WEEK_MS)).toMatchObject({
       profile: w2,
+      sourceFocus: "strength", // carried from preceding working week
       weekIndex: 2,
       isDeload: true,
     });
@@ -121,87 +127,142 @@ describe("resolveFocusProfile", () => {
     });
   });
 
-  it("resolves per-routine FocusProfiles in 'dup' mode with optional periodic deloads", () => {
-    const upperHyp: FocusProfile = {
-      focus: "hypertrophy",
-      targetReps: 10,
-      targetRpe: 8.0,
-      setMultiplier: 1.0,
-    };
-    const lowerHyp: FocusProfile = {
-      focus: "hypertrophy",
-      targetReps: 8,
-      targetRpe: 8.0,
-      setMultiplier: 1.0,
-    };
-    const fullStr: FocusProfile = {
-      focus: "strength",
-      targetReps: 5,
-      targetRpe: 8.5,
-      setMultiplier: 1.0,
-    };
+  it("rotates per-routine FocusProfiles session-to-session in 'dup' mode with periodic deloads", () => {
+    const hyp = defaultFocusProfile("hypertrophy");
+    const str = defaultFocusProfile("strength");
+    const peak = defaultFocusProfile("peaking");
 
     const p = makePlan({
       periodizationMode: "dup",
-      routineIds: ["r1", "r2", "r3"],
+      routineIds: ["r1"],
       deloadEveryNWeeks: 4, // 3 working weeks + 1 deload week
-      routineFocuses: { r1: upperHyp, r2: lowerHyp, r3: fullStr },
+      routineFocuses: { r1: [hyp, str, peak] },
     });
 
-    // Working weeks (0, 1, 2): each routine gets its own profile
-    expect(resolveFocusProfile(p, "r1", 0)).toMatchObject({
-      profile: upperHyp,
+    // Session 1 (0 prior) → Hypertrophy
+    const s1 = 0;
+    expect(resolveFocusProfile(p, "r1", s1, [])).toMatchObject({
+      profile: hyp,
+      sourceFocus: "hypertrophy",
+      rotationIndex: 0,
+      rotationCount: 3,
       weekIndex: 0,
       weekCount: 4,
       isDeload: false,
     });
-    expect(resolveFocusProfile(p, "r2", WEEK_MS)).toMatchObject({
-      profile: lowerHyp,
-      weekIndex: 1,
-      isDeload: false,
-    });
-    expect(resolveFocusProfile(p, "r3", 2 * WEEK_MS)).toMatchObject({
-      profile: fullStr,
-      weekIndex: 2,
+
+    // Session 2 (1 prior) → Strength
+    const s2 = 2 * DAY_MS;
+    expect(resolveFocusProfile(p, "r1", s2, [s1])).toMatchObject({
+      profile: str,
+      sourceFocus: "strength",
+      rotationIndex: 1,
+      rotationCount: 3,
       isDeload: false,
     });
 
-    // Week 3 (4th week): deload overrides working focus, preserving the routine's reps!
-    const r1Deload = resolveFocusProfile(p, "r1", 3 * WEEK_MS);
-    expect(r1Deload).toMatchObject({
+    // Session 3 (2 prior) → Peaking
+    const s3 = 4 * DAY_MS;
+    expect(resolveFocusProfile(p, "r1", s3, [s1, s2])).toMatchObject({
+      profile: peak,
+      sourceFocus: "peaking",
+      rotationIndex: 2,
+      rotationCount: 3,
+      isDeload: false,
+    });
+
+    // Session 4 wraps back to Hypertrophy
+    const s4 = WEEK_MS;
+    expect(resolveFocusProfile(p, "r1", s4, [s1, s2, s3])).toMatchObject({
+      profile: hyp,
+      rotationIndex: 0,
+      isDeload: false,
+    });
+
+    // Week 3 (4th week): deload overrides working focus, preserving current rotation step's reps
+    // With 4 prior working sessions, next rotation step is index 1 (Strength, 5 reps).
+    const dlTs = 3 * WEEK_MS + DAY_MS;
+    const dlRes = resolveFocusProfile(p, "r1", dlTs, [s1, s2, s3, s4]);
+    expect(dlRes).toMatchObject({
       weekIndex: 3,
       weekCount: 4,
+      rotationIndex: 1,
+      sourceFocus: "strength",
       isDeload: true,
       profile: {
         focus: "deload",
-        targetReps: 10, // preserved from r1's working profile
+        targetReps: 5,
         targetRpe: 6.5,
         setMultiplier: 0.5,
       },
     });
-    const r3Deload = resolveFocusProfile(p, "r3", 3 * WEEK_MS);
-    expect(r3Deload.profile?.targetReps).toBe(5); // preserved from r3
 
-    // Week 4 wraps back to working week
-    expect(resolveFocusProfile(p, "r3", 4 * WEEK_MS)).toMatchObject({
-      profile: fullStr,
+    // Week 4 (after deload): the deload session does NOT consume a working rotation step,
+    // so the lifter picks up right at Strength (index 1)!
+    const postDl = 4 * WEEK_MS;
+    expect(
+      resolveFocusProfile(p, "r1", postDl, [s1, s2, s3, s4, dlTs]),
+    ).toMatchObject({
+      profile: str,
+      rotationIndex: 1,
       weekIndex: 0,
       isDeload: false,
     });
   });
 
-  it("supports DUP without periodic deloads (deloadEveryNWeeks = null)", () => {
+  it("honors dupRotationOverride to manually set next session's focus", () => {
+    const hyp = defaultFocusProfile("hypertrophy");
+    const str = defaultFocusProfile("strength");
+    const peak = defaultFocusProfile("peaking");
+    const overrideAt = 10 * DAY_MS;
+    const p = makePlan({
+      periodizationMode: "dup",
+      deloadEveryNWeeks: null,
+      routineFocuses: { r1: [hyp, str, peak] },
+      dupRotationOverride: { r1: { focusIndex: 2, setAt: overrideAt } },
+    });
+
+    // Before override: normal count-based rotation
+    expect(resolveFocusProfile(p, "r1", 5 * DAY_MS, [DAY_MS])).toMatchObject({
+      profile: str,
+      rotationIndex: 1,
+    });
+
+    // Right at/after override: jumps to index 2 (Peaking), ignoring older workouts
+    expect(
+      resolveFocusProfile(p, "r1", overrideAt + DAY_MS, [DAY_MS, 5 * DAY_MS]),
+    ).toMatchObject({
+      profile: peak,
+      rotationIndex: 2,
+    });
+
+    // One workout completed after override advances from 2 → 0 (Hypertrophy)
+    expect(
+      resolveFocusProfile(p, "r1", overrideAt + 3 * DAY_MS, [
+        DAY_MS,
+        overrideAt + DAY_MS,
+      ]),
+    ).toMatchObject({
+      profile: hyp,
+      rotationIndex: 0,
+    });
+  });
+
+  it("supports DUP single-focus routines without periodic deloads", () => {
     const prof = defaultFocusProfile("strength");
     const p = makePlan({
       periodizationMode: "dup",
       deloadEveryNWeeks: null,
-      routineFocuses: { r1: prof },
+      routineFocuses: { r1: [prof] },
     });
     expect(resolveFocusProfile(p, "r1", 10 * WEEK_MS)).toEqual({
       mode: "dup",
       profile: prof,
+      sourceFocus: "strength",
       weekIndex: null,
       weekCount: null,
+      rotationIndex: 0,
+      rotationCount: 1,
       isDeload: false,
     });
   });
@@ -222,12 +283,55 @@ describe("applyFocusProfile", () => {
     expect(eff.isDeload).toBe(false);
   });
 
+  it("honors per-slot focusReps overrides and carries them into deload via sourceFocus", () => {
+    const squat = defaultSlotConfig("straight", {
+      targetSets: 4,
+      targetReps: 8,
+      targetRpe: 8,
+      periodized: true,
+      focusReps: { hypertrophy: 6, strength: 3 },
+    });
+
+    // Custom reps override plan defaults, while targetRpe still follows plan
+    expect(
+      applyFocusProfile(squat, defaultFocusProfile("hypertrophy")),
+    ).toMatchObject({
+      targetSets: 4,
+      targetReps: 6,
+      targetRpe: 8.0,
+      isDeload: false,
+    });
+    expect(
+      applyFocusProfile(squat, defaultFocusProfile("strength")),
+    ).toMatchObject({
+      targetReps: 3,
+      targetRpe: 8.5,
+    });
+    // Unset focus (peaking) falls back to plan's FocusProfile targetReps
+    expect(
+      applyFocusProfile(squat, defaultFocusProfile("peaking")),
+    ).toMatchObject({
+      targetReps: 2,
+      targetRpe: 9.0,
+    });
+    // Deload week preserves custom focusReps of the preceding/active sourceFocus
+    expect(
+      applyFocusProfile(squat, defaultFocusProfile("deload"), "strength"),
+    ).toMatchObject({
+      targetSets: 2,
+      targetReps: 3,
+      targetRpe: 6.5,
+      isDeload: true,
+    });
+  });
+
   it("leaves periodized = false slots untouched on both working and deload profiles", () => {
     const cfg = defaultSlotConfig("straight", {
       targetSets: 3,
       targetReps: 12,
       targetRpe: 8,
       periodized: false,
+      focusReps: { hypertrophy: 6 },
     });
     expect(
       applyFocusProfile(cfg, defaultFocusProfile("peaking")),

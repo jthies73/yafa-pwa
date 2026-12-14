@@ -78,7 +78,8 @@ Plans support three periodization modes in `MesocycleSheet`:
 
 - **None**: Every slot uses its own configured sets, reps, and RPE.
 - **Block**: An ordered cycle of weeks (`FocusProfile[]`) — e.g. Hypertrophy → Strength → Peaking → Deload — with customizable reps, RPE, and volume multiplier per week, plus manual current-week override (with optional Monday alignment).
-- **DUP (Daily Undulating Periodization)**: Each routine owns its own customizable `FocusProfile` (e.g. Upper Hypertrophy `10 @ 8.0` vs. Heavy Strength `5 @ 8.5`), with optional periodic deload weeks (`deloadEveryNWeeks`) that preserve each routine's working reps while easing RPE (`6.5`) and halving set volume (`0.5×`, min 1 set).
+- **DUP (Daily Undulating Periodization)**: Each routine owns an ordered repeating rotation of `FocusProfile[]` (e.g. _Full Body_ undulating `Hypertrophy → Strength → Peaking` across consecutive sessions, with tap-to-set next session focus), plus optional periodic deload weeks (`deloadEveryNWeeks`) that preserve the current rotation step's working reps while easing RPE (`6.5`) and halving set volume (`0.5×`, min 1 set) without skipping a rotation step.
+- **Per-Exercise Focus Overrides**: Periodized exercises hide plan-owned `Reps` and `Target RPE` in `ExerciseConfigSheet`, and optionally allow setting custom rep targets per focus (`Hypertrophy` / `Strength` / `Peaking`) when a specific lift needs its own rep range.
 
 ---
 

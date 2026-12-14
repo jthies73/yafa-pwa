@@ -2,6 +2,7 @@ import type {
   FocusProfile,
   PeriodizationFocus,
   PeriodizationMode,
+  WorkingFocus,
 } from "../db/types";
 import { MATRIX_MAX_RPE, MATRIX_MIN_RPE, RPE_STEP } from "../engine/constants";
 
@@ -164,10 +165,17 @@ export const FOCUS_ORDER: PeriodizationFocus[] = [
   "deload",
 ];
 
+/** Working focuses (non-deload) that support per-slot custom rep overrides. */
+export const WORKING_FOCUS_ORDER: WorkingFocus[] = [
+  "hypertrophy",
+  "strength",
+  "peaking",
+];
+
 const weeksOf = (focuses: PeriodizationFocus[]): FocusProfile[] =>
   focuses.map((focus) => defaultFocusProfile(focus));
 
-/** One-click starting points surfaced as preset buttons in the editor. */
+/** One-click starting points surfaced as preset buttons in Block mode. */
 export const MESOCYCLE_PRESETS: { name: string; weeks: FocusProfile[] }[] = [
   {
     name: "Classic 6-week peak",
@@ -183,5 +191,20 @@ export const MESOCYCLE_PRESETS: { name: string; weeks: FocusProfile[] }[] = [
   {
     name: "4-week accumulation",
     weeks: weeksOf(["hypertrophy", "hypertrophy", "hypertrophy", "deload"]),
+  },
+];
+
+/** Starter session-to-session rotations for DUP mode. */
+export const DUP_ROTATION_PRESETS: {
+  name: string;
+  profiles: FocusProfile[];
+}[] = [
+  {
+    name: "Hyp / Str",
+    profiles: weeksOf(["hypertrophy", "strength"]),
+  },
+  {
+    name: "Hyp / Str / Peak",
+    profiles: weeksOf(["hypertrophy", "strength", "peaking"]),
   },
 ];

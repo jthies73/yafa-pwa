@@ -3,7 +3,7 @@
   "releases": [
     {
       "version": "0.22.0",
-      "notes": "- Workout engine rework: unified single-c1RM progression loop with Straight Sets and Top Set + Back-Off structures, single target RPE, and per-slot drivesProgression / periodized toggles.\n- User-confirmed c1RM updates on the workout summary sheet (Accept / Skip per exercise) plus manual c1RM edit, −10% reset, and clear controls on Exercise Details and Workout Preview.\n- Block and DUP (Daily Undulating) periodization with customizable Focus Profiles and periodic deloads.\n- Live top-set → back-off weight derivation during workouts (provisional weights update automatically from your actual logged top set).\n- Simplified adherence score (prescribed-set completion ratio) and automatic Dexie v13 schema & backup migration."
+      "notes": "- Workout engine rework: unified single-c1RM progression loop with Straight Sets and Top Set + Back-Off structures, single target RPE, and per-slot drivesProgression / periodized toggles (with optional per-focus custom rep overrides and plan-controlled fields hidden when periodized).\n- User-confirmed c1RM updates on the workout summary sheet (Accept / Skip per exercise) plus manual c1RM edit, −10% reset, and clear controls on Exercise Details and Workout Preview.\n- Block and DUP (Daily Undulating) periodization with customizable Focus Profiles, per-routine undulating DUP session rotations, and periodic deloads.\n- Live top-set → back-off weight derivation during workouts (provisional weights update automatically from your actual logged top set).\n- Simplified adherence score (prescribed-set completion ratio) and automatic Dexie v13/v14 schema & backup migration."
     },
     {
       "version": "0.21.2",

@@ -17,6 +17,7 @@ import {
   createRoutine,
   getExercisesByIds,
   getRoutinesByIds,
+  getRoutineWorkoutStartTimes,
   setPlanPeriodization,
   setPlanWeekOverride,
   type PlanInput,
@@ -29,7 +30,13 @@ import {
   formatFocusProfile,
 } from "../config/periodization";
 import { getConfigSetCount } from "../utils/progression";
-import { weekBoundary, weekProgressFrom } from "../engine/periodization";
+import {
+  applyFocusProfile,
+  resolveFocusProfile,
+  weekBoundary,
+  weekProgressFrom,
+  type ResolvedPeriodization,
+} from "../engine/periodization";
 import AppFab from "./AppFab.vue";
 import PlanFormSheet from "./PlanFormSheet.vue";
 import RoutineFormSheet from "./RoutineFormSheet.vue";
@@ -47,6 +54,7 @@ const router = useRouter();
 const plan = ref<Plan | null>(null);
 const routines = ref<Routine[]>([]);
 const exercisesMap = ref<Record<string, Exercise>>({});
+const routineResolutions = ref<Record<string, ResolvedPeriodization>>({});
 const loading = ref(true);
 
 let subscription: { unsubscribe(): void } | undefined;
@@ -63,7 +71,26 @@ onMounted(() => {
       ),
     );
 
-    return { plan: p, routines: validRoutines, exercisesMap: eMap };
+    const now = Date.now();
+    const resolutions: Record<string, ResolvedPeriodization> = {};
+    if (p.periodizationMode !== "none") {
+      await Promise.all(
+        validRoutines.map(async (r) => {
+          const prior =
+            p.periodizationMode === "dup"
+              ? await getRoutineWorkoutStartTimes(r.id, now)
+              : [];
+          resolutions[r.id] = resolveFocusProfile(p, r.id, now, prior);
+        }),
+      );
+    }
+
+    return {
+      plan: p,
+      routines: validRoutines,
+      exercisesMap: eMap,
+      routineResolutions: resolutions,
+    };
   }).subscribe({
     next: (result) => {
       loading.value = false;
@@ -71,6 +98,7 @@ onMounted(() => {
         plan.value = result.plan;
         routines.value = result.routines;
         exercisesMap.value = result.exercisesMap;
+        routineResolutions.value = result.routineResolutions;
       }
     },
     error: (err) => {
@@ -99,12 +127,24 @@ const getProgressionType = (config?: RoutineExerciseConfig) => {
   return config.drivesProgression ? "Straight Sets" : "Straight Sets (Static)";
 };
 
-const getSetsAndReps = (config?: RoutineExerciseConfig) => {
+const getSetsAndReps = (
+  config: RoutineExerciseConfig | undefined,
+  routineId: string,
+) => {
   if (!config) return "—";
+  const resolved = routineResolutions.value[routineId];
+  const eff =
+    resolved?.profile && config.periodized
+      ? applyFocusProfile(config, resolved.profile, resolved.sourceFocus)
+      : null;
   if (config.setStructure === "topset_backoff") {
-    return `1 × ${config.targetReps} + ${config.backOffSets ?? 3} back-offs`;
+    const reps = eff ? eff.targetReps : config.targetReps;
+    const backOffs = eff ? eff.backOffSets : (config.backOffSets ?? 3);
+    return `1 × ${reps} + ${backOffs} back-offs`;
   }
-  return `${config.targetSets} × ${config.targetReps}`;
+  const sets = eff ? eff.targetSets : config.targetSets;
+  const reps = eff ? eff.targetReps : config.targetReps;
+  return `${sets} × ${reps}`;
 };
 
 const handleRoutineClick = (routine: Routine) => {
@@ -217,8 +257,41 @@ const isDupDeloadWeek = computed(
     currentCycleWeekIndex.value === plan.value.deloadEveryNWeeks - 1,
 );
 
-const routineFocusOf = (routineId: string): FocusProfile | null =>
-  isDupMode.value ? (plan.value?.routineFocuses?.[routineId] ?? null) : null;
+const routineRotationOf = (routineId: string): FocusProfile[] =>
+  isDupMode.value ? (plan.value?.routineFocuses?.[routineId] ?? []) : [];
+
+const dupNextIndices = computed<Record<string, number>>(() => {
+  const out: Record<string, number> = {};
+  for (const [rid, res] of Object.entries(routineResolutions.value)) {
+    if (res.rotationIndex != null) out[rid] = res.rotationIndex;
+  }
+  return out;
+});
+
+const nextRoutineFocusOf = (
+  routineId: string,
+): {
+  profile: FocusProfile;
+  rotationIndex: number | null;
+  rotationCount: number | null;
+} | null => {
+  if (!isDupMode.value) return null;
+  const res = routineResolutions.value[routineId];
+  if (res?.profile) {
+    return {
+      profile: res.profile,
+      rotationIndex: res.rotationIndex,
+      rotationCount: res.rotationCount,
+    };
+  }
+  const list = routineRotationOf(routineId);
+  if (!list.length) return null;
+  return {
+    profile: list[0],
+    rotationIndex: 0,
+    rotationCount: list.length,
+  };
+};
 
 // "2 Hypertrophy · 2 Strength · 1 Peaking · 1 Deload" in canonical focus order.
 const mesocycleBreakdown = computed(() => {
@@ -499,26 +572,46 @@ const requestDeletePlan = () => {
             <div
               v-for="r in routines"
               :key="r.id"
-              class="flex items-center justify-between gap-3 text-xs"
+              class="flex flex-wrap items-center justify-between gap-2 text-xs"
             >
               <span
                 class="font-semibold text-text-h-light dark:text-text-h-dark truncate"
               >
                 {{ r.name }}
               </span>
-              <span
-                v-if="routineFocusOf(r.id)"
-                class="inline-flex items-center gap-1.5 rounded-md px-2 py-0.5 font-bold shrink-0"
-                :style="{
-                  color: FOCUS_META[routineFocusOf(r.id)!.focus].colorVar,
-                  backgroundColor: `color-mix(in srgb, ${FOCUS_META[routineFocusOf(r.id)!.focus].colorVar} 14%, transparent)`,
-                }"
+              <div
+                v-if="routineRotationOf(r.id).length"
+                class="flex flex-wrap items-center gap-1"
               >
-                <span>{{ FOCUS_META[routineFocusOf(r.id)!.focus].short }}</span>
-                <span class="font-mono font-semibold">
-                  {{ formatFocusProfile(routineFocusOf(r.id)!, true) }}
-                </span>
-              </span>
+                <template
+                  v-for="(prof, pIdx) in routineRotationOf(r.id)"
+                  :key="pIdx"
+                >
+                  <span
+                    v-if="pIdx > 0"
+                    class="text-[10px] text-text-light dark:text-text-dark opacity-35"
+                  >
+                    →
+                  </span>
+                  <span
+                    class="inline-flex items-center gap-1 rounded-md px-2 py-0.5 font-bold shrink-0"
+                    :class="
+                      dupNextIndices[r.id] === pIdx && !isDupDeloadWeek
+                        ? 'ring-1 ring-accent'
+                        : 'opacity-70'
+                    "
+                    :style="{
+                      color: FOCUS_META[prof.focus].colorVar,
+                      backgroundColor: `color-mix(in srgb, ${FOCUS_META[prof.focus].colorVar} 14%, transparent)`,
+                    }"
+                  >
+                    <span>{{ FOCUS_META[prof.focus].short }}</span>
+                    <span class="font-mono font-semibold">
+                      {{ formatFocusProfile(prof, true) }}
+                    </span>
+                  </span>
+                </template>
+              </div>
               <span
                 v-else
                 class="text-text-light dark:text-text-dark opacity-50 italic shrink-0"
@@ -599,17 +692,36 @@ const requestDeletePlan = () => {
                   {{ routine.name }}
                 </h3>
                 <span
-                  v-if="routineFocusOf(routine.id)"
+                  v-if="nextRoutineFocusOf(routine.id)"
                   class="self-start inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-bold"
                   :style="{
                     color:
-                      FOCUS_META[routineFocusOf(routine.id)!.focus].colorVar,
-                    backgroundColor: `color-mix(in srgb, ${FOCUS_META[routineFocusOf(routine.id)!.focus].colorVar} 14%, transparent)`,
+                      FOCUS_META[nextRoutineFocusOf(routine.id)!.profile.focus]
+                        .colorVar,
+                    backgroundColor: `color-mix(in srgb, ${FOCUS_META[nextRoutineFocusOf(routine.id)!.profile.focus].colorVar} 14%, transparent)`,
                   }"
                 >
-                  {{ FOCUS_META[routineFocusOf(routine.id)!.focus].short }} ·
+                  <span
+                    v-if="
+                      !isDupDeloadWeek &&
+                      (nextRoutineFocusOf(routine.id)!.rotationCount ?? 0) > 1
+                    "
+                    class="font-mono opacity-80"
+                  >
+                    S{{
+                      (nextRoutineFocusOf(routine.id)!.rotationIndex ?? 0) + 1
+                    }}/{{ nextRoutineFocusOf(routine.id)!.rotationCount }} ·
+                  </span>
+                  {{
+                    FOCUS_META[nextRoutineFocusOf(routine.id)!.profile.focus]
+                      .short
+                  }}
+                  ·
                   <span class="font-mono font-semibold">{{
-                    formatFocusProfile(routineFocusOf(routine.id)!, true)
+                    formatFocusProfile(
+                      nextRoutineFocusOf(routine.id)!.profile,
+                      true,
+                    )
                   }}</span>
                 </span>
               </div>
@@ -662,7 +774,7 @@ const requestDeletePlan = () => {
                     <span
                       class="text-xs md:text-sm text-text-h-light dark:text-text-h-dark font-mono font-semibold break-words text-right"
                     >
-                      {{ getSetsAndReps(rEx.config) }}
+                      {{ getSetsAndReps(rEx.config, routine.id) }}
                     </span>
                   </div>
                 </div>
@@ -731,6 +843,7 @@ const requestDeletePlan = () => {
       :is-editing="plan?.periodizationMode !== 'none'"
       :plan="plan"
       :routines="routines"
+      :dup-next-indices="dupNextIndices"
       @save="handleSavePeriodization"
     />
 

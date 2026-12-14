@@ -5,14 +5,21 @@ import type {
   RoutineExerciseConfig,
   SetStructure,
   WeightIncrementUnit,
+  WorkingFocus,
 } from "../db/types";
 import {
   DEFAULT_SLOT_CONFIG,
   DEFAULT_TOPSET_EXTRAS,
   defaultSlotConfig,
   normalizeSlotConfig,
+  sanitizeFocusReps,
 } from "../config/progression";
-import { FOCUS_META, formatFocusProfile } from "../config/periodization";
+import {
+  DEFAULT_FOCUS_PROFILES,
+  FOCUS_META,
+  formatFocusProfile,
+  WORKING_FOCUS_ORDER,
+} from "../config/periodization";
 import { snapRpe } from "../engine/matrix";
 import { getProgressionState } from "../db/repository";
 import AppBottomSheet from "./AppBottomSheet.vue";
@@ -35,6 +42,9 @@ const props = defineProps<{
   initialNotes?: string;
   periodizationEnabled?: boolean;
   activeFocusProfile?: FocusProfile | null;
+  activeSourceFocus?: WorkingFocus | null;
+  /** Plan-defined default reps per working focus (used as placeholders for custom overrides). */
+  planFocusDefaults?: Partial<Record<WorkingFocus, number>>;
   initialC1rm?: number | null;
 }>();
 
@@ -68,6 +78,7 @@ const effectiveC1rm = computed(() => props.initialC1rm ?? dbC1rm.value);
 
 const form = ref<RoutineExerciseConfig>(defaultSlotConfig("straight"));
 const configNotes = ref("");
+const customFocusRepsEnabled = ref(false);
 
 const SET_STRUCTURES: { value: SetStructure; label: string }[] = [
   { value: "straight", label: "Straight Sets" },
@@ -79,13 +90,23 @@ watch(
   (isOpen) => {
     if (!isOpen) return;
     configNotes.value = props.initialNotes ?? "";
-    form.value = props.initialConfig
+    const loaded = props.initialConfig
       ? normalizeSlotConfig(props.initialConfig)
       : defaultSlotConfig("straight", {
           periodized: props.periodizationEnabled ?? true,
         });
+    form.value = {
+      ...loaded,
+      ...(loaded.focusReps ? { focusReps: { ...loaded.focusReps } } : {}),
+    };
+    customFocusRepsEnabled.value = Boolean(loaded.focusReps);
   },
   { immediate: true },
+);
+
+/** True when plan periodization is active and this slot follows it — plan owns Reps & RPE. */
+const isPeriodizedActive = computed(() =>
+  Boolean(props.periodizationEnabled && form.value.periodized),
 );
 
 const changeStructure = (structure: SetStructure) => {
@@ -101,7 +122,62 @@ const changeStructure = (structure: SetStructure) => {
     incrementUnit: prev.incrementUnit,
     drivesProgression: prev.drivesProgression,
     periodized: prev.periodized,
+    ...(prev.focusReps ? { focusReps: { ...prev.focusReps } } : {}),
   });
+};
+
+const toggleCustomFocusReps = (enabled: boolean) => {
+  customFocusRepsEnabled.value = enabled;
+  if (!enabled) {
+    form.value = { ...form.value, focusReps: undefined };
+  } else if (!form.value.focusReps) {
+    form.value = { ...form.value, focusReps: {} };
+  }
+};
+
+const focusDefaultReps = (focus: WorkingFocus): number =>
+  props.planFocusDefaults?.[focus] ??
+  DEFAULT_FOCUS_PROFILES[focus].targetReps ??
+  8;
+
+const onFocusRepInput = (focus: WorkingFocus, e: Event) => {
+  const raw = (e.target as HTMLInputElement).value.trim();
+  const next: Partial<Record<WorkingFocus, number>> = {
+    ...(form.value.focusReps ?? {}),
+  };
+  if (raw === "") {
+    delete next[focus];
+  } else {
+    const parsed = parseInt(raw, 10);
+    if (Number.isFinite(parsed) && parsed >= 1) {
+      next[focus] = parsed;
+    }
+  }
+  form.value = { ...form.value, focusReps: next };
+};
+
+// When periodized is active on top-set/back-off, show blank ("= Top") whenever
+// backOffReps tracks targetReps so no stale base rep count is surfaced.
+const periodizedBackOffRepsDisplay = computed(() => {
+  if (
+    form.value.backOffReps == null ||
+    form.value.backOffReps === form.value.targetReps
+  ) {
+    return "";
+  }
+  return String(form.value.backOffReps);
+});
+
+const onPeriodizedBackOffRepsInput = (e: Event) => {
+  const raw = (e.target as HTMLInputElement).value.trim();
+  if (raw === "") {
+    form.value.backOffReps = form.value.targetReps;
+    return;
+  }
+  const parsed = parseInt(raw, 10);
+  if (Number.isFinite(parsed) && parsed >= 1) {
+    form.value.backOffReps = parsed;
+  }
 };
 
 const incrementValue = computed<number>({
@@ -143,12 +219,18 @@ const sanitizeConfig = (raw: RoutineExerciseConfig): RoutineExerciseConfig => {
       : DEFAULT_SLOT_CONFIG.weightIncrement,
   );
 
+  const focusReps =
+    raw.periodized && customFocusRepsEnabled.value
+      ? sanitizeFocusReps(raw.focusReps)
+      : undefined;
+
   const base: Partial<RoutineExerciseConfig> = {
     ...raw,
     targetSets,
     targetReps,
     targetRpe,
     weightIncrement,
+    focusReps,
   };
 
   if (raw.setStructure === "topset_backoff") {
@@ -263,10 +345,79 @@ const inputClass =
         </div>
       </div>
 
+      <!-- Follow Plan Periodization toggle (placed above target fields since it owns Reps & RPE) -->
+      <div v-if="periodizationEnabled" class="flex flex-col gap-1.5">
+        <span class="flex items-center gap-1">
+          <label
+            class="text-xs font-bold uppercase tracking-wider text-text-light dark:text-text-dark opacity-60"
+          >
+            Follow Plan Periodization
+          </label>
+          <InfoIcon topic="periodized" />
+        </span>
+        <button
+          type="button"
+          role="switch"
+          :aria-checked="form.periodized"
+          class="flex cursor-pointer select-none gap-1 rounded-xl border border-border-light bg-surface-light p-1 dark:border-border-dark dark:bg-surface-dark"
+          @click="form.periodized = !form.periodized"
+        >
+          <span
+            class="flex-1 rounded-lg px-3 py-1.5 text-center text-xs transition-colors duration-150"
+            :class="
+              form.periodized
+                ? 'bg-accent text-bg-dark font-bold'
+                : 'text-text-light dark:text-text-dark'
+            "
+          >
+            On
+          </span>
+          <span
+            class="flex-1 rounded-lg px-3 py-1.5 text-center text-xs transition-colors duration-150"
+            :class="
+              !form.periodized
+                ? 'bg-accent text-bg-dark font-bold'
+                : 'text-text-light dark:text-text-dark'
+            "
+          >
+            Off
+          </span>
+        </button>
+        <div
+          v-if="form.periodized && activeFocusProfile"
+          class="flex flex-wrap items-center gap-1.5 text-xs text-text-light dark:text-text-dark"
+        >
+          <span class="opacity-65">Plan controls Reps &amp; RPE · Active:</span>
+          <span
+            class="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-bold"
+            :style="{
+              color: FOCUS_META[activeFocusProfile.focus].colorVar,
+              backgroundColor: `color-mix(in srgb, ${FOCUS_META[activeFocusProfile.focus].colorVar} 14%, transparent)`,
+            }"
+          >
+            {{ FOCUS_META[activeFocusProfile.focus].label }} ·
+            <span class="font-mono font-semibold">{{
+              formatFocusProfile(activeFocusProfile)
+            }}</span>
+          </span>
+        </div>
+        <p
+          v-else
+          class="text-xs text-text-light dark:text-text-dark opacity-60"
+        >
+          {{
+            form.periodized
+              ? "Plan periodization sets Reps, Target RPE, and deload volume."
+              : "Keeps this slot's own sets, reps, and RPE across all weeks (including deloads)."
+          }}
+        </p>
+      </div>
+
       <!-- Straight Sets fields -->
       <div
         v-if="form.setStructure === 'straight'"
-        class="grid grid-cols-3 gap-3"
+        class="grid gap-3"
+        :class="isPeriodizedActive ? 'grid-cols-1' : 'grid-cols-3'"
       >
         <div class="flex flex-col gap-1.5">
           <label
@@ -283,7 +434,7 @@ const inputClass =
             :class="inputClass"
           />
         </div>
-        <div class="flex flex-col gap-1.5">
+        <div v-if="!isPeriodizedActive" class="flex flex-col gap-1.5">
           <label
             class="text-xs font-bold uppercase tracking-wider text-text-light dark:text-text-dark opacity-60"
           >
@@ -298,7 +449,7 @@ const inputClass =
             :class="inputClass"
           />
         </div>
-        <div class="flex flex-col gap-1.5">
+        <div v-if="!isPeriodizedActive" class="flex flex-col gap-1.5">
           <span class="flex items-center gap-1">
             <label
               class="text-xs font-bold uppercase tracking-wider text-text-light dark:text-text-dark opacity-60"
@@ -322,7 +473,7 @@ const inputClass =
 
       <!-- Top Set + Back-Off fields -->
       <div v-else class="flex flex-col gap-3">
-        <div class="grid grid-cols-2 gap-3">
+        <div v-if="!isPeriodizedActive" class="grid grid-cols-2 gap-3">
           <div class="flex flex-col gap-1.5">
             <label
               class="text-xs font-bold uppercase tracking-wider text-text-light dark:text-text-dark opacity-60"
@@ -388,6 +539,18 @@ const inputClass =
               <InfoIcon topic="backOffReps" />
             </span>
             <input
+              v-if="isPeriodizedActive"
+              v-numpad="'integer'"
+              v-keynav
+              type="number"
+              min="1"
+              placeholder="= Top"
+              :value="periodizedBackOffRepsDisplay"
+              :class="inputClass"
+              @input="onPeriodizedBackOffRepsInput"
+            />
+            <input
+              v-else
               v-model.number="form.backOffReps"
               v-numpad="'integer'"
               v-keynav
@@ -423,6 +586,81 @@ const inputClass =
             </div>
           </div>
         </div>
+      </div>
+
+      <!-- Optional per-focus rep overrides (only when Follow Plan Periodization is On) -->
+      <div v-if="isPeriodizedActive" class="flex flex-col gap-2">
+        <div class="flex items-center justify-between gap-2">
+          <span class="flex items-center gap-1">
+            <label
+              class="text-xs font-bold uppercase tracking-wider text-text-light dark:text-text-dark opacity-60"
+            >
+              Reps per Focus
+            </label>
+            <InfoIcon topic="focusReps" />
+          </span>
+          <button
+            type="button"
+            role="switch"
+            :aria-checked="customFocusRepsEnabled"
+            class="flex cursor-pointer select-none gap-1 rounded-lg border border-border-light bg-surface-light p-0.5 dark:border-border-dark dark:bg-surface-dark"
+            @click="toggleCustomFocusReps(!customFocusRepsEnabled)"
+          >
+            <span
+              class="rounded-md px-2.5 py-1 text-[11px] transition-colors duration-150"
+              :class="
+                !customFocusRepsEnabled
+                  ? 'bg-accent text-bg-dark font-bold'
+                  : 'text-text-light dark:text-text-dark opacity-60'
+              "
+            >
+              Plan Default
+            </span>
+            <span
+              class="rounded-md px-2.5 py-1 text-[11px] transition-colors duration-150"
+              :class="
+                customFocusRepsEnabled
+                  ? 'bg-accent text-bg-dark font-bold'
+                  : 'text-text-light dark:text-text-dark opacity-60'
+              "
+            >
+              Custom
+            </span>
+          </button>
+        </div>
+
+        <div v-if="customFocusRepsEnabled" class="grid grid-cols-3 gap-2.5">
+          <div
+            v-for="focus in WORKING_FOCUS_ORDER"
+            :key="focus"
+            class="flex flex-col gap-1"
+          >
+            <label
+              class="text-[11px] font-bold uppercase tracking-wider"
+              :style="{ color: FOCUS_META[focus].colorVar }"
+            >
+              {{ FOCUS_META[focus].short }}
+            </label>
+            <input
+              v-numpad="'integer'"
+              v-keynav
+              type="number"
+              min="1"
+              max="30"
+              :placeholder="String(focusDefaultReps(focus))"
+              :value="form.focusReps?.[focus] ?? ''"
+              :class="inputClass"
+              @input="onFocusRepInput(focus, $event)"
+            />
+          </div>
+        </div>
+        <p
+          v-if="customFocusRepsEnabled"
+          class="text-xs text-text-light dark:text-text-dark opacity-60"
+        >
+          Override reps for this lift per focus (leave blank to use the plan's
+          default). Target RPE still follows the plan.
+        </p>
       </div>
 
       <!-- Drives progression toggle -->
@@ -481,79 +719,12 @@ const inputClass =
         info-topic="weightIncrement"
       />
 
-      <!-- Periodized toggle (when plan has periodization) -->
-      <div v-if="periodizationEnabled" class="flex flex-col gap-1.5">
-        <span class="flex items-center gap-1">
-          <label
-            class="text-xs font-bold uppercase tracking-wider text-text-light dark:text-text-dark opacity-60"
-          >
-            Follow Plan Periodization
-          </label>
-          <InfoIcon topic="periodized" />
-        </span>
-        <button
-          type="button"
-          role="switch"
-          :aria-checked="form.periodized"
-          class="flex cursor-pointer select-none gap-1 rounded-xl border border-border-light bg-surface-light p-1 dark:border-border-dark dark:bg-surface-dark"
-          @click="form.periodized = !form.periodized"
-        >
-          <span
-            class="flex-1 rounded-lg px-3 py-1.5 text-center text-xs transition-colors duration-150"
-            :class="
-              form.periodized
-                ? 'bg-accent text-bg-dark font-bold'
-                : 'text-text-light dark:text-text-dark'
-            "
-          >
-            On
-          </span>
-          <span
-            class="flex-1 rounded-lg px-3 py-1.5 text-center text-xs transition-colors duration-150"
-            :class="
-              !form.periodized
-                ? 'bg-accent text-bg-dark font-bold'
-                : 'text-text-light dark:text-text-dark'
-            "
-          >
-            Off
-          </span>
-        </button>
-        <div
-          v-if="form.periodized && activeFocusProfile"
-          class="flex flex-wrap items-center gap-1.5 text-xs text-text-light dark:text-text-dark"
-        >
-          <span class="opacity-65">Active profile:</span>
-          <span
-            class="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-bold"
-            :style="{
-              color: FOCUS_META[activeFocusProfile.focus].colorVar,
-              backgroundColor: `color-mix(in srgb, ${FOCUS_META[activeFocusProfile.focus].colorVar} 14%, transparent)`,
-            }"
-          >
-            {{ FOCUS_META[activeFocusProfile.focus].label }} ·
-            <span class="font-mono font-semibold">{{
-              formatFocusProfile(activeFocusProfile)
-            }}</span>
-          </span>
-        </div>
-        <p
-          v-else
-          class="text-xs text-text-light dark:text-text-dark opacity-60"
-        >
-          {{
-            form.periodized
-              ? "Plan periodization overrides reps, RPE, and deload volume."
-              : "Keeps this slot's own sets, reps, and RPE across all weeks (including deloads)."
-          }}
-        </p>
-      </div>
-
       <!-- Progression Preview -->
       <ProgressionPreviewCard
         :config="form"
         :c1rm="effectiveC1rm"
         :active-focus-profile="periodizationEnabled ? activeFocusProfile : null"
+        :active-source-focus="periodizationEnabled ? activeSourceFocus : null"
       />
 
       <!-- Global exercise notes -->

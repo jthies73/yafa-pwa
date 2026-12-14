@@ -32,11 +32,11 @@ Default presets (`DEFAULT_FOCUS_PROFILES`, `defaultFocusProfile`, `sanitizeFocus
 
 ## Three periodization modes
 
-| Mode    | Stored on `Plan` (`src/db/types.ts`)                                    | Resolution (`resolveFocusProfile`, `src/engine/periodization.ts`)                                                                                                                                                                                                                                                              |
-| ------- | ----------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `none`  | `periodizationMode: "none"`                                             | Returns `profile: null`. Every slot uses its own configured sets, reps, and RPE.                                                                                                                                                                                                                                               |
-| `block` | `mesocycle: FocusProfile[]` + optional `mesocycleWeekOverride`          | Week index `absWeek % mesocycle.length` (negative-safe) supplies that week's `FocusProfile` to **all** routines trained that week.                                                                                                                                                                                             |
-| `dup`   | `routineFocuses: Record<routineId, FocusProfile>` + `deloadEveryNWeeks` | Each routine owns its own `FocusProfile` (e.g. Upper Hypertrophy `10 @ 8.0` vs. Heavy Strength `5 @ 8.5`). When `deloadEveryNWeeks = N` (`≥ 1`), week `N − 1` of every `N`-week cycle overrides with a deload profile that **preserves the routine's working `targetReps`**, sets `targetRpe = 6.5`, and scales sets by `0.5`. |
+| Mode    | Stored on `Plan` (`src/db/types.ts`)                                                              | Resolution (`resolveFocusProfile`, `src/engine/periodization.ts`)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
+| ------- | ------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `none`  | `periodizationMode: "none"`                                                                       | Returns `profile: null`. Every slot uses its own configured sets, reps, and RPE.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
+| `block` | `mesocycle: FocusProfile[]` + optional `mesocycleWeekOverride`                                    | Week index `absWeek % mesocycle.length` (negative-safe) supplies that week's `FocusProfile` to **all** routines trained that week.                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
+| `dup`   | `routineFocuses: Record<routineId, FocusProfile[]>` + `dupRotationOverride` + `deloadEveryNWeeks` | Each routine owns an ordered repeating **rotation** of Focus Profiles (e.g. _Full Body_ → `[Hypertrophy, Strength, Peaking]`) that advances across consecutive completed non-deload sessions of that routine (with tap-to-set next session override via `dupRotationOverride`). A 1-element list stays fixed for separate Heavy/Light routines. When `deloadEveryNWeeks = N` (`≥ 1`), week `N − 1` of every `N`-week cycle overrides with a deload profile preserving the current rotation step's reps (`targetRpe = 6.5`, `setMultiplier = 0.5`) without consuming a working rotation step. |
 
 ## Week boundaries & manual override
 
@@ -61,15 +61,15 @@ flowchart LR
     RAW --> EFF
 ```
 
-Exact rules in `applyFocusProfile(rawConfig, profile)` (`src/engine/periodization.ts`):
+Exact rules in `applyFocusProfile(rawConfig, profile, sourceFocus?)` (`src/engine/periodization.ts`):
 
 - **`periodized: false` (Strict opt-out — Option A)**: when `profile == null` or `base.periodized === false`, returns the normalized slot config completely untouched with `isDeload: false` — even during a deload week. Non-periodized accessories keep their own reps, RPE, set counts, and normal progression eligibility (closed ticket: `docs/tickets/deload-non-periodized-slots.md`).
 - **`periodized: true` — Working focus (`hypertrophy` / `strength` / `peaking`)**:
-  - Replaces `targetReps` (clamped ≥ 1, when `profile.targetReps != null`) and `targetRpe` (snapped via `snapRpe`).
+  - Replaces `targetReps` (using `config.focusReps[profile.focus]` when set on the slot, else `profile.targetReps`, clamped ≥ 1) and `targetRpe` (snapped via `snapRpe`).
   - For `topset_backoff`, overrides the top set's reps and RPE; `backOffReps` updates alongside `targetReps` when it was unset or matched the slot's base `targetReps`, and stays independent when configured to a distinct custom rep count.
-  - Scales set counts if `profile.setMultiplier` is set and `≠ 1`.
+  - Working weeks keep each slot's configured `targetSets` / `backOffSets` (`setMultiplier = 1.0`).
 - **`periodized: true` — Deload focus (`focus === "deload"`)**:
-  - Keeps effective reps (`profile.targetReps ?? base.targetReps` — so Block deloads keep the slot's reps, and DUP deloads keep the routine's working reps).
+  - Keeps effective reps (`config.focusReps[sourceFocus]` if configured on the slot, else `profile.targetReps ?? base.targetReps` — where `sourceFocus` is the preceding working week in Block mode or the current rotation step in DUP mode).
   - Sets `targetRpe = snapRpe(profile.targetRpe)` (default `6.5`).
   - Scales working sets (`straight`) or back-off sets (`topset_backoff`, when `> 0`) by `setMultiplier` (default `0.5`, clamped to at least `1` set via `max(1, round(sets × mult))`).
   - Sets `isDeload: true`, which tells post-workout evaluation to suppress normal `progress` and `reset_recommended` proposals (allowing only `seed` on cold start or `recalibrate` on >±10% divergence; see [[applying-results]]).
@@ -83,9 +83,9 @@ Exact rules in `applyFocusProfile(rawConfig, profile)` (`src/engine/periodizatio
 
 ## UI
 
-- **`MesocycleSheet.vue`** — periodization editor: `None` / `Block` / `DUP` segmented mode picker; Block week builder with presets (`MESOCYCLE_PRESETS`), drag-reorder, per-week editable `FocusProfileEditor.vue`, manual current-week override (with Monday alignment), and live `MesocycleChart.vue`; DUP per-routine `FocusProfileEditor.vue` list and periodic deload interval (`deloadEveryNWeeks`). Saves via `setPlanPeriodization` and `setPlanWeekOverride`.
-- **`ExerciseConfigSheet.vue`** — shows the **Follow Plan Periodization** (`periodized`) toggle and active Focus Profile preview when `periodizationEnabled` is true.
-- **`WorkoutPreviewSheet.vue`** — displays the active Focus Profile banner (mode, week position, reps @ RPE, deload badge) before starting.
+- **`MesocycleSheet.vue`** — periodization editor: `None` / `Block` / `DUP` segmented mode picker; Block week builder with presets (`MESOCYCLE_PRESETS`), drag-reorder, per-week editable `FocusProfileEditor.vue`, manual current-week override (with Monday alignment), and live `MesocycleChart.vue`; DUP per-routine Focus Profile rotations (`DUP_ROTATION_PRESETS`, `+ Add session focus`, tap `S#` to set next session focus) and periodic deload interval (`deloadEveryNWeeks`). Saves via `setPlanPeriodization` and `setPlanWeekOverride`.
+- **`ExerciseConfigSheet.vue`** — places **Follow Plan Periodization** (`periodized`) above the target inputs when `periodizationEnabled` is true. While `periodized` is On, hides plan-controlled `Reps` and `Target RPE` fields and offers an optional **Reps per Focus** (`Plan Default` / `Custom`) override for lifts needing their own rep ranges per phase (`focusReps`).
+- **`WorkoutPreviewSheet.vue`** — displays the active Focus Profile banner (mode, Block week or DUP rotation step `Session X of Y`, reps @ RPE, deload badge) before starting.
 
 ## Key functions
 

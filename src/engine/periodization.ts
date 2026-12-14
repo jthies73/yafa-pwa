@@ -5,6 +5,7 @@ import type {
   RoutineExerciseConfig,
   SetStructure,
   WeightIncrementUnit,
+  WorkingFocus,
 } from "../db/types";
 import { defaultFocusProfile } from "../config/periodization";
 import {
@@ -19,11 +20,13 @@ import { snapRpe } from "./matrix";
 //
 // Owns both halves of training-phase resolution:
 //   1. Calendar math locating `at` within the plan's repeating week cycle.
-//   2. Resolving the active FocusProfile (Block week or DUP routine + periodic
-//      deload) and applying it to a slot's RoutineExerciseConfig.
+//   2. Resolving the active FocusProfile (Block week or DUP per-routine
+//      session rotation + periodic deload) and applying it to a slot's
+//      RoutineExerciseConfig (honoring optional per-slot `focusReps`).
 //
-// Pure and clock-free (`at` is always injected), so previews, prescriptions,
-// and post-workout evaluations share the exact same logic.
+// Pure and clock-free (`at` and prior workout startTimes are always injected),
+// so previews, prescriptions, and post-workout evaluations share the exact
+// same logic.
 // ----------------------------------------------
 
 // ---- Week boundaries ----
@@ -94,28 +97,61 @@ export function weekProgressAt(
 /** Fraction through the week that a resolved `weekBoundary` already located. */
 export const weekProgressFrom = progressThroughWeek;
 
+/** True when `ts` falls in a DUP plan's periodic deload week. */
+export function isPeriodicDeloadAt(plan: Plan, ts: number): boolean {
+  const deloadEvery = plan.deloadEveryNWeeks ?? null;
+  if (deloadEvery == null || deloadEvery < 1) return false;
+  const absWeek = absoluteWeekIndex(plan, ts);
+  const weekIndex = ((absWeek % deloadEvery) + deloadEvery) % deloadEvery;
+  return weekIndex === deloadEvery - 1;
+}
+
 // ---- Focus Profile resolution ----
 
 export interface ResolvedPeriodization {
   mode: PeriodizationMode;
   profile: FocusProfile | null;
-  weekIndex: number | null; // 0-based index within cycle (block: absWeek % len; dup+deload: absWeek % N)
-  weekCount: number | null; // cycle length in weeks (null when uncycled)
+  /** Working focus backing a deload week (so per-slot focusReps carry over). */
+  sourceFocus: WorkingFocus | null;
+  /** 0-based week within cycle (block: absWeek % len; dup+deload: absWeek % N). */
+  weekIndex: number | null;
+  weekCount: number | null;
+  /** 0-based session step within a DUP routine's FocusProfile[] rotation. */
+  rotationIndex: number | null;
+  rotationCount: number | null;
   isDeload: boolean;
+}
+
+/** Walk backward from `weekIndex` in a Block mesocycle to find the preceding working focus. */
+function precedingWorkingFocus(
+  weeks: FocusProfile[],
+  weekIndex: number,
+): WorkingFocus | null {
+  const len = weeks.length;
+  for (let step = 1; step < len; step++) {
+    const idx = (weekIndex - step + len) % len;
+    const focus = weeks[idx].focus;
+    if (focus !== "deload") return focus;
+  }
+  return null;
 }
 
 /**
  * Resolve the active FocusProfile for a plan + routine at timestamp `at`.
  *   • "none"  → no profile (slots keep their own targets).
  *   • "block" → week `absWeek % mesocycle.length` supplies the profile for all routines.
- *   • "dup"   → each routine owns its own profile in `plan.routineFocuses[routineId]`;
- *               when `deloadEveryNWeeks` is set, week `N - 1` of every N-week cycle
- *               overrides with a deload profile preserving the routine's targetReps.
+ *   • "dup"   → each routine owns an ordered rotation `plan.routineFocuses[routineId]`
+ *               (`FocusProfile[]`) that advances with each completed non-deload session
+ *               of that routine (or from `dupRotationOverride[routineId]`). When
+ *               `deloadEveryNWeeks` is set, week `N - 1` of every N-week cycle overrides
+ *               with a deload profile preserving the current rotation step's targetReps
+ *               without consuming a working rotation slot.
  */
 export function resolveFocusProfile(
   plan: Plan | undefined,
   routineId: string | undefined,
   at: number,
+  priorRoutineStartTimes: number[] = [],
 ): ResolvedPeriodization {
   const mode: PeriodizationMode = plan?.periodizationMode ?? "none";
 
@@ -123,8 +159,11 @@ export function resolveFocusProfile(
     return {
       mode: "none",
       profile: null,
+      sourceFocus: null,
       weekIndex: null,
       weekCount: null,
+      rotationIndex: null,
+      rotationCount: null,
       isDeload: false,
     };
   }
@@ -135,8 +174,11 @@ export function resolveFocusProfile(
       return {
         mode: "block",
         profile: null,
+        sourceFocus: null,
         weekIndex: null,
         weekCount: null,
+        rotationIndex: null,
+        rotationCount: null,
         isDeload: false,
       };
     }
@@ -147,16 +189,43 @@ export function resolveFocusProfile(
     return {
       mode: "block",
       profile,
+      sourceFocus:
+        profile.focus === "deload"
+          ? precedingWorkingFocus(weeks, weekIndex)
+          : profile.focus,
       weekIndex,
       weekCount: len,
+      rotationIndex: null,
+      rotationCount: null,
       isDeload: profile.focus === "deload",
     };
   }
 
-  // DUP mode
-  const baseProfile = routineId
-    ? (plan.routineFocuses?.[routineId] ?? null)
-    : null;
+  // DUP mode: per-routine undulating rotation + optional periodic deload week.
+  const rotation = routineId ? (plan.routineFocuses?.[routineId] ?? []) : [];
+  let rotationIndex: number | null = null;
+  let rotationCount: number | null = null;
+  let baseProfile: FocusProfile | null = null;
+
+  if (rotation.length > 0 && routineId) {
+    rotationCount = rotation.length;
+    const override = plan.dupRotationOverride?.[routineId];
+    const activeOverride =
+      override && at >= override.setAt ? override : undefined;
+    const lowerBound = activeOverride ? activeOverride.setAt : -Infinity;
+    // Only non-deload completed sessions strictly before `at` advance the rotation.
+    const workingSessions = priorRoutineStartTimes.filter(
+      (ts) => ts >= lowerBound && ts < at && !isPeriodicDeloadAt(plan, ts),
+    ).length;
+    const rawIdx = (activeOverride?.focusIndex ?? 0) + workingSessions;
+    rotationIndex =
+      ((rawIdx % rotation.length) + rotation.length) % rotation.length;
+    baseProfile = rotation[rotationIndex];
+  }
+
+  const baseSourceFocus: WorkingFocus | null =
+    baseProfile && baseProfile.focus !== "deload" ? baseProfile.focus : null;
+
   const deloadEvery = plan.deloadEveryNWeeks ?? null;
 
   if (deloadEvery != null && deloadEvery >= 1) {
@@ -168,14 +237,17 @@ export function resolveFocusProfile(
       const deloadPreset = defaultFocusProfile("deload");
       const deloadProfile: FocusProfile = {
         ...deloadPreset,
-        // Preserve the routine's working reps during a DUP deload week.
+        // Preserve the current rotation step's working reps during a DUP deload week.
         targetReps: baseProfile?.targetReps ?? null,
       };
       return {
         mode: "dup",
         profile: deloadProfile,
+        sourceFocus: baseSourceFocus,
         weekIndex,
         weekCount: deloadEvery,
+        rotationIndex,
+        rotationCount,
         isDeload: true,
       };
     }
@@ -183,8 +255,11 @@ export function resolveFocusProfile(
     return {
       mode: "dup",
       profile: baseProfile,
+      sourceFocus: baseSourceFocus,
       weekIndex,
       weekCount: deloadEvery,
+      rotationIndex,
+      rotationCount,
       isDeload: baseProfile?.focus === "deload",
     };
   }
@@ -192,8 +267,11 @@ export function resolveFocusProfile(
   return {
     mode: "dup",
     profile: baseProfile,
+    sourceFocus: baseSourceFocus,
     weekIndex: null,
     weekCount: null,
+    rotationIndex,
+    rotationCount,
     isDeload: baseProfile?.focus === "deload",
   };
 }
@@ -227,18 +305,19 @@ const scaleSets = (sets: number, mult: number): number =>
  *   • If `profile == null` or `config.periodized === false`: returns the
  *     normalized slot config untouched (`isDeload: false`).
  *   • Working focus (`hypertrophy` | `strength` | `peaking`):
- *       replaces `targetReps` (when profile.targetReps != null) and `targetRpe`.
- *       For `topset_backoff`, overrides top-set reps/RPE — and updates
- *       `backOffReps` when it tracks `targetReps` (absent or equal to base).
- *       Applies `setMultiplier` if set and != 1.
+ *       replaces `targetReps` (using `config.focusReps[focus]` if configured,
+ *       else `profile.targetReps`) and `targetRpe`. For `topset_backoff`,
+ *       overrides top-set reps/RPE — and updates `backOffReps` when it tracks
+ *       `targetReps` (absent or equal to base).
  *   • Deload focus:
- *       keeps effective reps (`profile.targetReps ?? base.targetReps`), sets
- *       `targetRpe = profile.targetRpe`, and scales working/back-off sets by
- *       `setMultiplier` (default 0.5, min 1 set).
+ *       keeps effective reps (`config.focusReps[sourceFocus]` if set, else
+ *       `profile.targetReps ?? base.targetReps`), sets `targetRpe = profile.targetRpe`,
+ *       and scales working/back-off sets by `setMultiplier` (default 0.5, min 1 set).
  */
 export function applyFocusProfile(
   rawConfig: RoutineExerciseConfig | undefined,
   profile: FocusProfile | null,
+  sourceFocus?: WorkingFocus | null,
 ): EffectiveSlotConfig {
   const base = normalizeSlotConfig(rawConfig);
   const baseBackOffSets = base.backOffSets ?? DEFAULT_TOPSET_EXTRAS.backOffSets;
@@ -268,10 +347,16 @@ export function applyFocusProfile(
     rawConfig?.backOffReps == null || rawConfig.backOffReps === base.targetReps;
 
   const isDeload = profile.focus === "deload";
+  const focusKey: WorkingFocus | null =
+    profile.focus === "deload" ? (sourceFocus ?? null) : profile.focus;
+  const customReps = focusKey != null ? base.focusReps?.[focusKey] : undefined;
+
   const effectiveReps =
-    profile.targetReps != null
-      ? clampReps(profile.targetReps)
-      : base.targetReps;
+    customReps != null
+      ? clampReps(customReps)
+      : profile.targetReps != null
+        ? clampReps(profile.targetReps)
+        : base.targetReps;
   const effectiveRpe = snapRpe(profile.targetRpe);
   const effectiveBackOffReps = backOffTracksTop
     ? effectiveReps

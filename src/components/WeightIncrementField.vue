@@ -5,11 +5,9 @@ import { useWeightUnit } from "../composables/useWeightUnit";
 import { useWeightField } from "../composables/useWeightField";
 import InfoIcon from "./InfoIcon.vue";
 
-// A c1RM-relative amount a progression model works with — by default the weight
-// increment added on a win, but relabelable for any param sharing the same
-// semantics (e.g. the fatigue reduction). It can be expressed in kg OR as a
-// percent of c1RM, so this field owns BOTH the value and the unit and renders
-// the right input for each:
+// A c1RM-relative amount — by default the weight increment proposed on a win.
+// It can be expressed in kg OR as a percent of c1RM, so this field owns BOTH
+// the value and the unit and renders the right input for each:
 //   • kg      → reuse the kg/lbs bridge (value is stored in kg; shown/edited in
 //               the user's display unit), identical to every other weight input.
 //   • percent → a plain numeric input; the stored number is the raw percent of
@@ -58,9 +56,8 @@ const setUnit = (next: WeightIncrementUnit) => {
 
 const toggleUnit = () => setUnit(unit.value === "kg" ? "percent" : "kg");
 
-// Let the parent flush the kg buffer on Save without a blur (matches the
-// matrix-editor persist pattern). No-op in percent mode — that input is bound
-// directly to the model and is always current.
+// Let the parent flush the kg buffer on Save without a blur. No-op in percent
+// mode — that input is bound directly to the model and is always current.
 const commit = () => {
   if (unit.value === "kg") commitKg();
 };

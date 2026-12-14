@@ -70,7 +70,7 @@ After a workout, the engine proposes c1RM updates on the summary sheet for you t
     title: "Estimated 1RM (e1RM)",
     body: `A 1-rep-max estimate read off any single set via the RPE matrix (weight ÷ the matrix percentage for those reps and RPE).
 
-It's an analytics signal for tracking trend and spotting PRs. It doesn't directly set your weights — but a sustained gap between your e1RM and your training max (c1RM) gently nudges the training max back toward reality over time.`,
+It's an analytics signal for tracking trend and spotting PRs. It doesn't directly set your weights — but if your demonstrated e1RM diverges by more than 10% from your c1RM, the engine proposes a recalibration on the summary sheet.`,
   },
   rpe: {
     title: "RPE",

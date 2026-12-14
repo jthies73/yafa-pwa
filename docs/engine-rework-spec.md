@@ -1,7 +1,8 @@
 ---
 title: Workout Engine Rework — Functional Specification
-status: draft
+status: implemented
 created: 2026-12-10
+updated: 2026-12-14
 scope: yafa-pwa
 ---
 
@@ -12,10 +13,11 @@ scope: yafa-pwa
 This specification defines a rigorous teardown and rebuild of the `yafa-pwa` workout engine. The goal is to strip away accumulated heuristic complexity and replace it with a **small, orthogonal, rock-solid core** that is predictable for the lifter and clean to build upon.
 
 ### Core Principles
+
 1. **One strength anchor, one progression loop.** Every exercise has a single persisted `c1RM` (calculative 1RM, total-load space). There are no competing progression state machines (`doubleRepCursor`, `regressionStreak`, `resetPending`, `none` model).
-2. **The user is always in control of `c1RM`.** Post-workout evaluation produces *proposals* rather than silent mutations. The lifter confirms or skips every `c1RM` change on the workout summary sheet, and can manually adjust or reset `c1RM` at any time.
+2. **The user is always in control of `c1RM`.** Post-workout evaluation produces _proposals_ rather than silent mutations. The lifter confirms or skips every `c1RM` change on the workout summary sheet, and can manually adjust or reset `c1RM` at any time.
 3. **Periodization owns rep/RPE emphasis.** Instead of brittle additive deltas and per-field locks, periodization (Block or DUP) supplies concrete **Focus Profiles** (`targetReps`, `targetRpe`), and each exercise slot opts in or out with a single `periodized` toggle.
-4. **Live performance drives in-session back-offs.** Top-set + back-off weights are derived from the *actual top set logged in that session*, never from a rigid `backOffRpe` matrix solve against `c1RM`.
+4. **Live performance drives in-session back-offs.** Top-set + back-off weights are derived from the _actual top set logged in that session_, never from a rigid `backOffRpe` matrix solve against `c1RM`.
 5. **Strict analytics firewall.** Adherence, PRs, and charts remain read-only views over history and never feed progression decisions.
 
 ---
@@ -24,17 +26,17 @@ This specification defines a rigorous teardown and rebuild of the `yafa-pwa` wor
 
 The following features, data fields, engine modules, and UI surfaces are **deleted** as part of the rework:
 
-| Area | Removed Feature / Concept | Code & Data Impact |
-| :--- | :--- | :--- |
-| **RPE Matrix** | Adaptive matrix learning (`correctRpeMatrix`, `learnedRpeMatrix`, deviation gate) & manual per-exercise overrides | Remove learning logic (`fold.ts`), `RPE_MATRIX_CORRECTION_*` constants, `Exercise.rpeMatrix`, `setMatrixCell`, `enforceMatrixMonotonicity`, `ExerciseRpeMatrixEditor.vue`, and override UI. Keep read-only global matrix view in `SettingsPage.vue` and preserve a clean **`resolveRpeMatrix(exerciseId?)` seam** in `matrix.ts` as a placeholder for future reintroduction. |
-| **Session Fatigue** | Muscle-overlap fatigue tiers (100/75/50/25%), anchor reduction, and evaluation un-fatiguing | Delete `src/engine/fatigue.ts`; remove `fatigueReduction` / `fatigueReductionUnit` from configs; remove fatigue toggle from `WorkoutCalculatorPanel.vue` and fatigue UI from `ExerciseConfigSheet.vue` / `WorkoutPreviewSheet.vue`. |
-| **Progression Models** | `linear`, `double`, `topset_backoff`, `none` taxonomy & `doubleRepCursor` | Remove `ProgressionModelType` union, `doubleRepCursor` on `ProgressionState`, `advanceDoubleCursor`, and per-model branching. Replaced by a single unified progression loop + `setStructure` (`straight` \| `topset_backoff`). |
-| **RPE Ceiling** | Separate `rpeCeiling` load-cap knob | Remove `rpeCeiling` from all configs, UI, and prescription load math. Single `targetRpe` both prescribes and judges. |
-| **Regression Streaks & Two-Phase Resets** | `regressionStreak`, `resetPending`, `consumeReset`, `REGRESSION_RESET_TRIGGER` | Remove hidden streak/reset state from `ProgressionState` and `state.ts`; remove pending-reset simulation from `previewWorkout` and write-on-start side effect from `prescribeWorkout`. |
-| **Back-off RPE Solving** | `backOffRpe` and `solveReps`-derived back-off rep counts | Remove `backOffRpe` from config and `solveReps` derivation from `prescription.ts`. Back-off reps are explicit; back-off weights derive from actual top-set weight. |
-| **Per-Field Periodization Locks** | `lockedFields`, `LOCKABLE_FIELDS`, `LockToggle.vue`, fixed `MESO_RPE_DELTA` / `MESO_REP_DELTA` | Delete `LockToggle.vue` and `LOCKABLE_FIELDS`. Replaced by Focus Profiles + a single per-slot `periodized` toggle. |
-| **Vestigial Config Fields** | Legacy top-level mirror fields on `RoutineExerciseConfig` (`targetSets`, `minReps`, etc.) | Remove deprecated top-level mirror fields via schema migration. |
-| **Complex Adherence** | Multi-factor weighted penalties (`ADHERENCE_WEIGHTS`, RPE/rep/weight deviation scoring, "Why not 100%?" breakdown) | Replace with simple prescribed-set completion ratio; remove breakdown UI from `SummaryHero.vue`. |
+| Area                                      | Removed Feature / Concept                                                                                          | Code & Data Impact                                                                                                                                                                                                                                                                                                                                                           |
+| :---------------------------------------- | :----------------------------------------------------------------------------------------------------------------- | :--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **RPE Matrix**                            | Adaptive matrix learning (`correctRpeMatrix`, `learnedRpeMatrix`, deviation gate) & manual per-exercise overrides  | Remove learning logic (`fold.ts`), `RPE_MATRIX_CORRECTION_*` constants, `Exercise.rpeMatrix`, `setMatrixCell`, `enforceMatrixMonotonicity`, `ExerciseRpeMatrixEditor.vue`, and override UI. Keep read-only global matrix view in `SettingsPage.vue` and preserve a clean **`resolveRpeMatrix(exerciseId?)` seam** in `matrix.ts` as a placeholder for future reintroduction. |
+| **Session Fatigue**                       | Muscle-overlap fatigue tiers (100/75/50/25%), anchor reduction, and evaluation un-fatiguing                        | Delete `src/engine/fatigue.ts`; remove `fatigueReduction` / `fatigueReductionUnit` from configs; remove fatigue toggle from `WorkoutCalculatorPanel.vue` and fatigue UI from `ExerciseConfigSheet.vue` / `WorkoutPreviewSheet.vue`.                                                                                                                                          |
+| **Progression Models**                    | `linear`, `double`, `topset_backoff`, `none` taxonomy & `doubleRepCursor`                                          | Remove `ProgressionModelType` union, `doubleRepCursor` on `ProgressionState`, `advanceDoubleCursor`, and per-model branching. Replaced by a single unified progression loop + `setStructure` (`straight` \| `topset_backoff`).                                                                                                                                               |
+| **RPE Ceiling**                           | Separate `rpeCeiling` load-cap knob                                                                                | Remove `rpeCeiling` from all configs, UI, and prescription load math. Single `targetRpe` both prescribes and judges.                                                                                                                                                                                                                                                         |
+| **Regression Streaks & Two-Phase Resets** | `regressionStreak`, `resetPending`, `consumeReset`, `REGRESSION_RESET_TRIGGER`                                     | Remove hidden streak/reset state from `ProgressionState` and `state.ts`; remove pending-reset simulation from `previewWorkout` and write-on-start side effect from `prescribeWorkout`.                                                                                                                                                                                       |
+| **Back-off RPE Solving**                  | `backOffRpe` and `solveReps`-derived back-off rep counts                                                           | Remove `backOffRpe` from config and `solveReps` derivation from `prescription.ts`. Back-off reps are explicit; back-off weights derive from actual top-set weight.                                                                                                                                                                                                           |
+| **Per-Field Periodization Locks**         | `lockedFields`, `LOCKABLE_FIELDS`, `LockToggle.vue`, fixed `MESO_RPE_DELTA` / `MESO_REP_DELTA`                     | Delete `LockToggle.vue` and `LOCKABLE_FIELDS`. Replaced by Focus Profiles + a single per-slot `periodized` toggle.                                                                                                                                                                                                                                                           |
+| **Vestigial Config Fields**               | Legacy top-level mirror fields on `RoutineExerciseConfig` (`targetSets`, `minReps`, etc.)                          | Remove deprecated top-level mirror fields via schema migration.                                                                                                                                                                                                                                                                                                              |
+| **Complex Adherence**                     | Multi-factor weighted penalties (`ADHERENCE_WEIGHTS`, RPE/rep/weight deviation scoring, "Why not 100%?" breakdown) | Replace with simple prescribed-set completion ratio; remove breakdown UI from `SummaryHero.vue`.                                                                                                                                                                                                                                                                             |
 
 ---
 
@@ -56,6 +58,7 @@ flowchart LR
 ```
 
 ### Module 1: Global RPE Matrix & Bodyweight Space (`matrix.ts`, `bodyweight.ts`, `calculator.ts`)
+
 - **Single Global Matrix (with Extensibility Seam)**: `DEFAULT_RPE_MATRIX` (reps 1–15, RPE 6–10 in 0.5 steps, RTS-based) is the sole lookup table for all exercises right now. Exact rep-row lookup, linear interpolation on the RPE axis, clamped at grid edges.
   - **Future-proofing placeholder**: All engine consumers continue to obtain their matrix through a thin `resolveRpeMatrix(_exerciseId?: string): RpeMatrix` helper (currently returning `DEFAULT_RPE_MATRIX`) and accept `matrix` as an explicit parameter in pure math functions. Because per-exercise RPE matrix learning is planned to return later with a cleaner model, keeping this seam avoids rewiring callers when it's reintroduced.
 - **Weight Math**:
@@ -76,23 +79,24 @@ flowchart LR
 
 Each routine slot (`RoutineExercise`) embeds a clean, flat `RoutineExerciseConfig`:
 
-| Field | Type | Default | Purpose |
-| :--- | :--- | :--- | :--- |
-| `setStructure` | `'straight' \| 'topset_backoff'` | `'straight'` | Determines how sets are prescribed and evaluated. |
-| `targetSets` | `number` | `3` | Working sets (for `straight`). |
-| `targetReps` | `number` | `8` | Target reps per set (for `straight`), or top-set reps (for `topset_backoff`). |
-| `targetRpe` | `number` | `8` | Target RPE for prescription and evaluation (single knob; no ceiling). |
-| `backOffSets` | `number` *(topset only)* | `3` | Number of back-off sets after the top set. |
-| `backOffReps` | `number` *(topset only)* | *(defaults to `targetReps`)* | Explicit target reps for back-off sets (never matrix-derived). |
-| `percentageDrop` | `number` *(topset only)* | `10` | Percentage drop from the **actual logged top-set total load** (e.g. `10` = −10%). |
-| `weightIncrement` | `number` | `2.5` | `c1RM` bump proposed on a successful session. |
-| `incrementUnit` | `'kg' \| 'percent'` | `'kg'` | Flat kg or compounding % of current `c1RM`. |
-| `drivesProgression` | `boolean` | `true` | Whether this slot proposes `c1RM` updates on workout finish. |
-| `periodized` | `boolean` | `true` *(when plan is periodized)* | Whether active plan periodization overrides this slot's reps/RPE. |
+| Field               | Type                             | Default                            | Purpose                                                                           |
+| :------------------ | :------------------------------- | :--------------------------------- | :-------------------------------------------------------------------------------- |
+| `setStructure`      | `'straight' \| 'topset_backoff'` | `'straight'`                       | Determines how sets are prescribed and evaluated.                                 |
+| `targetSets`        | `number`                         | `3`                                | Working sets (for `straight`).                                                    |
+| `targetReps`        | `number`                         | `8`                                | Target reps per set (for `straight`), or top-set reps (for `topset_backoff`).     |
+| `targetRpe`         | `number`                         | `8`                                | Target RPE for prescription and evaluation (single knob; no ceiling).             |
+| `backOffSets`       | `number` _(topset only)_         | `3`                                | Number of back-off sets after the top set.                                        |
+| `backOffReps`       | `number` _(topset only)_         | _(defaults to `targetReps`)_       | Explicit target reps for back-off sets (never matrix-derived).                    |
+| `percentageDrop`    | `number` _(topset only)_         | `10`                               | Percentage drop from the **actual logged top-set total load** (e.g. `10` = −10%). |
+| `weightIncrement`   | `number`                         | `2.5`                              | `c1RM` bump proposed on a successful session.                                     |
+| `incrementUnit`     | `'kg' \| 'percent'`              | `'kg'`                             | Flat kg or compounding % of current `c1RM`.                                       |
+| `drivesProgression` | `boolean`                        | `true`                             | Whether this slot proposes `c1RM` updates on workout finish.                      |
+| `periodized`        | `boolean`                        | `true` _(when plan is periodized)_ | Whether active plan periodization overrides this slot's reps/RPE.                 |
 
 **Key behaviors**:
+
 - **Slot alignment preserved**: Duplicate exercises in the same routine remain distinct ordered slots (no collapsing by `exerciseId` in the tracker).
-- **`drivesProgression = false`**: The slot still *reads* `c1RM` to prescribe weights (if seeded) and logs sets normally for volume/PRs/adherence, but it **never** generates a `c1RM` proposal (no seed, progress, recalibrate, or reset). This cleanly replaces the old `none` progression model.
+- **`drivesProgression = false`**: The slot still _reads_ `c1RM` to prescribe weights (if seeded) and logs sets normally for volume/PRs/adherence, but it **never** generates a `c1RM` proposal (no seed, progress, recalibrate, or reset). This cleanly replaces the old `none` progression model.
 
 ---
 
@@ -101,56 +105,61 @@ Each routine slot (`RoutineExercise`) embeds a clean, flat `RoutineExerciseConfi
 A `Plan` chooses one periodization mode via `periodizationMode: 'none' | 'block' | 'dup'`.
 
 #### Focus Profiles
+
 Instead of additive deltas, periodization uses **Focus Profiles**:
 
 ```ts
-type PeriodizationFocus = 'hypertrophy' | 'strength' | 'peaking' | 'deload';
+type PeriodizationFocus = "hypertrophy" | "strength" | "peaking" | "deload";
 
 interface FocusProfile {
   focus: PeriodizationFocus;
   targetReps: number | null; // null for deload (preserves base/routine reps)
-  targetRpe: number;         // target RPE for the focus (or deload RPE cap/target)
-  setMultiplier?: number;    // optional volume scaling (e.g. 0.5 on deload, 1.0 otherwise)
+  targetRpe: number; // target RPE for the focus (or deload RPE cap/target)
+  setMultiplier?: number; // optional volume scaling (e.g. 0.5 on deload, 1.0 otherwise)
 }
 ```
 
 **Default Focus Presets** (pre-filled when selecting a focus, **editable** per week in Block or per routine in DUP):
 
-| Focus | Default `targetReps` | Default `targetRpe` | Default `setMultiplier` | Notes |
-| :--- | :--- | :--- | :--- | :--- |
-| `hypertrophy` | `10` | `8.0` | `1.0` | Higher-rep volume work |
-| `strength` | `5` | `8.5` | `1.0` | Heavy compound focus |
-| `peaking` | `2` | `9.0` | `1.0` | Low-rep high-intensity peak |
-| `deload` | `null` *(keep reps)* | `6.5` | `0.5` *(min 1 set)* | Reduced intensity + half volume |
+| Focus         | Default `targetReps` | Default `targetRpe` | Default `setMultiplier` | Notes                           |
+| :------------ | :------------------- | :------------------ | :---------------------- | :------------------------------ |
+| `hypertrophy` | `10`                 | `8.0`               | `1.0`                   | Higher-rep volume work          |
+| `strength`    | `5`                  | `8.5`               | `1.0`                   | Heavy compound focus            |
+| `peaking`     | `2`                  | `9.0`               | `1.0`                   | Low-rep high-intensity peak     |
+| `deload`      | `null` _(keep reps)_ | `6.5`               | `0.5` _(min 1 set)_     | Reduced intensity + half volume |
 
 #### Mode A: `none` (Unperiodized)
+
 - Slots always use their own configured `targetSets`, `targetReps`, and `targetRpe`.
 
 #### Mode B: `block` (Week-Level Periodization)
+
 - The plan owns an ordered list of weeks (`mesocycle: FocusProfile[]`), wrapping modulo cycle length from `plan.created_at`.
-- Every week has a focus label *and* customizable `targetReps` / `targetRpe` (so Week 1 Strength can be `5 @ 8.0` and Week 2 Strength can be `4 @ 8.5`).
+- Every week has a focus label _and_ customizable `targetReps` / `targetRpe` (so Week 1 Strength can be `5 @ 8.0` and Week 2 Strength can be `4 @ 8.5`).
 - All routines trained in week `W` receive week `W`'s `FocusProfile`.
 
 #### Mode C: `dup` (Daily Undulating Periodization)
+
 - Each routine in the plan owns its own `FocusProfile` (stored on the plan's routine entry or routine config), e.g.:
-  - *Day 1 (Upper Hypertrophy)* → `hypertrophy`, `10 @ 8.0`
-  - *Day 2 (Lower Hypertrophy)* → `hypertrophy`, `8 @ 8.0` *(same focus, different target reps!)*
-  - *Day 3 (Full Body Strength)* → `strength`, `5 @ 8.5`
+  - _Day 1 (Upper Hypertrophy)_ → `hypertrophy`, `10 @ 8.0`
+  - _Day 2 (Lower Hypertrophy)_ → `hypertrophy`, `8 @ 8.0` _(same focus, different target reps!)_
+  - _Day 3 (Full Body Strength)_ → `strength`, `5 @ 8.5`
 - **Periodic Deloads**: The plan configures `deloadEveryNWeeks: number | null` (e.g. `4` = 3 working weeks + 1 deload week; `null` = off). During a deload week, the deload profile overrides the routine's working focus (preserving the routine's reps, dropping RPE to `6.5`, and scaling sets by `setMultiplier`).
 
 #### How a Focus Profile Applies to a Slot
+
 - **`periodized = true`**:
   - Working focus (`hypertrophy` / `strength` / `peaking`): replaces `targetReps` and `targetRpe` with the profile's values. For `topset_backoff`, this overrides the **top set's** reps and RPE (and `backOffReps` if it tracks `targetReps`).
   - Deload focus: keeps the effective reps, sets `targetRpe = profile.targetRpe` (e.g. `6.5`), and scales working/back-off set counts by `setMultiplier` (`max(1, round(sets × setMultiplier))`).
-- **`periodized = false`** *(e.g. isolation/accessories)*:
-  - Working focus: untouched — keeps the slot's own reps, RPE, and sets.
-  - Deload focus: keeps reps and sets, optionally eases `targetRpe` down to `min(targetRpe, deload.targetRpe)` (or leaves untouched — configurable/explicit in preview).
+- **`periodized = false`** _(e.g. isolation/accessories)_:
+  - Working and deload weeks: strictly untouched — plan periodization never modifies the slot's reps, RPE, or sets, and `isDeload` remains `false` (see closed ticket `docs/tickets/deload-non-periodized-slots.md`, Option A).
 
 ---
 
 ### Module 4: Prescription & In-Session Execution
 
 #### Prescription (`prescribeWorkout` / `previewWorkout`)
+
 - **Pure & Read-Only at Start**: Because two-phase `resetPending` is removed, `prescribeWorkout` has **zero DB write side effects** — preview and start run the exact same pure pipeline.
 - **Straight Sets**: `targetSets` rows at `(effectiveReps, effectiveRpe)` with `weight = roundToLoadable(weightFromE1rm(c1rm, effectiveReps, effectiveRpe) − bwOffset)`.
 - **Top Set + Back-off**:
@@ -159,6 +168,7 @@ interface FocusProfile {
 - **Cold Start (`c1rm == null`)**: All prescribed weights render as `null` (free-entry).
 
 #### In-Session Live Behaviors
+
 1. **Top-Set → Back-Off Live Derivation**:
    - The moment the user completes the top set with `actualTopWeight`, all remaining incomplete back-off rows automatically update to:
      `roundToLoadable((actualTopWeight + bwOffset) × (1 − percentageDrop / 100) − bwOffset)`
@@ -177,18 +187,20 @@ interface FocusProfile {
 ### Module 5: Post-Workout Evaluation & User-Confirmed `c1RM` Updates
 
 #### Persisted State (`ProgressionState`)
+
 `ProgressionState` is stripped down to its minimal essential form:
 
 ```ts
 interface ProgressionState {
   exerciseId: string;
-  c1rm: number | null;          // Unrounded total-load 1RM anchor
+  c1rm: number | null; // Unrounded total-load 1RM anchor
   lastWorkoutId: string | null; // Idempotency guard
   updated_at: number;
 }
 ```
 
 #### Finish Flow (Two-Step: Evaluate → User Confirms)
+
 1. **Build Summary & Persist Workout**:
    - Merge calculator sets, finalize `endTime`, drop untouched exercises.
    - Compute summary metrics (duration, sets, volume, simplified adherence, PRs against prior history).
@@ -201,13 +213,13 @@ interface ProgressionState {
      - **Cold Start (`c1rm == null`)**: Seed from best qualifying set (`seedE1rm`, with relaxed fallback). → Proposal: `seed` (**checked by default**).
      - **Large Divergence / Catch-Up**: Compute corroborated demonstrated e1RM across qualifying sets (in total-load space; for `topset_backoff`, use the top set if qualifying, otherwise qualifying sets). If `|demoE1rm − c1rm| / c1rm > 0.10` (±10%): propose `c1rm + 0.70 × (demoE1rm − c1rm)`. → Proposal: `recalibrate` (**checked by default**).
      - **Deterministic Rules (within ±10%)**:
-       - *Straight sets*:
+       - _Straight sets_:
          - **Success**: every prescribed set completed at prescribed weight (±2.5 kg), `actualReps ≥ targetReps`, and `actualRpe ≤ targetRpe`. → Proposal: `progress` (`c1rm + increment`, **checked by default**).
          - **Regression**: worst set (highest RPE, tie-broken by fewest reps) at prescribed weight (±2.5 kg) missed reps (`actualReps < targetReps`) or overshot RPE (`actualRpe > targetRpe`). → Proposal: `reset_recommended` (`c1rm × 0.90`, **unchecked by default**).
          - **Hold**: missing RPE, off-prescription weight, or deload week → no proposal (or informational `hold`).
-       - *Top set + back-off*:
+       - _Top set + back-off_:
          - Only the **top set** judges success/regression using the same criteria above (back-offs never block progression or trigger resets).
-       - *Deload weeks*:
+       - _Deload weeks_:
          - Deload sessions do **not** propose increments or regression resets (only `recalibrate` if a massive >±10% qualifying lift is logged, or `seed` on cold start).
    - **Multiple `drivesProgression = true` slots for the same exercise in one routine**:
      - Evaluate each slot against its own prescription; precedence order if they differ: `seed` > `recalibrate` > `progress` > `reset_recommended` > `hold`.
@@ -216,10 +228,11 @@ interface ProgressionState {
      - Each row shows: Exercise name, Reason badge (`Calibrated` / `Progressed` / `Recalibrated` / `Missed Target — Reset?`), `old c1RM → new c1RM` (and delta), and an **Accept / Skip toggle**.
      - `seed`, `progress`, and `recalibrate` default to **ON** (checked).
      - `reset_recommended` defaults to **OFF** (unchecked) so one fatigued session never silently drops `c1RM`, while giving a one-tap opt-in reset when the user feels stalled.
-   - Clicking **Done / Save** commits *only* the accepted proposals via `commitProgressionProposals(workoutId, acceptedProposals)` in a single Dexie transaction (and stamps `lastWorkoutId` for idempotency).
+   - Clicking **Done / Save** commits _only_ the accepted proposals via `commitProgressionProposals(workoutId, acceptedProposals)` in a single Dexie transaction (and stamps `lastWorkoutId` for idempotency).
    - Dismissing without confirming or skipping all leaves `c1RM` unchanged.
 
 #### Always-Available Manual `c1RM` Control
+
 - On `ExerciseDetailsPage.vue` (and accessible from `WorkoutPreviewSheet.vue`), display the exercise's current `c1RM` with:
   - Direct edit (set any value or clear back to cold start).
   - Quick **"Reset −10%"** button (with confirmation).
@@ -298,10 +311,12 @@ This work is designed to be executed incrementally in **6 self-contained phases*
 ## 6. Engineering Standards, Testing & Session Workflow
 
 ### Code Quality & Modularity
+
 - Optimize for **small, single-purpose modules** with explicit inputs/outputs and minimal coupling (`src/engine/` remains 100% pure with zero Vue or Dexie dependencies; `service.ts` is the sole DB orchestrator).
 - Delete dead code, unused types, and obsolete helpers aggressively during teardown rather than leaving compatibility shims behind (the one intentional seam is `resolveRpeMatrix` in `matrix.ts`).
 
 ### Pragmatic Testing
+
 - Focus tests on **high-value invariants and real user flows**:
   - Data migration (v12) and backup normalization.
   - Pure engine core: Focus Profile resolution (None / Block / DUP + deloads), prescription math (straight, top-set/back-off, bodyweight offset), evaluation proposals, and the full end-to-end loop (`loop.spec.ts`).
@@ -309,16 +324,18 @@ This work is designed to be executed incrementally in **6 self-contained phases*
 - **Avoid test bloat**: do not write redundant unit tests for trivial wrappers, static configs, or thin UI pass-throughs.
 
 ### UX Priority & Raising Issues (`docs/tickets/`)
+
 - **UX comes first**: every flow (configuring Block vs. DUP, toggling `drivesProgression` / `periodized`, seeing live back-off weights update after a top set, confirming/skipping `c1RM` proposals on the summary sheet) should feel obvious, low-friction, and mobile-first.
 - **Challenge questionable details**: whenever something during implementation feels inconsistent, confusing, or overcomplicated from a UX or domain standpoint, flag it explicitly and log a short ticket in `yafa-pwa/docs/tickets/<slug>.md` (problem, why it matters, proposed options) so we can resolve it deliberately instead of burying compromises in code.
 
 ### Recommended Session Split
+
 To keep context sharp and prevent drift across a large refactor, execute the roadmap across **4–5 focused sessions**, referencing this spec (`docs/engine-rework-spec.md`) at the start of each:
 
-| Session | Scope | Why Group Together |
-| :--- | :--- | :--- |
-| **Session 1** | **Phase 1 + Phase 2** *(Teardown, Dexie v12, & Pure Engine Rebuild)* | Schema changes and pure engine modules move in lockstep; ends with a clean, tested engine core and green `yarn type-check` / `yarn test:unit` (updating broken call sites minimally or stubbing where Phase 3–5 UI will replace them). |
-| **Session 2** | **Phase 3** *(Planning UI: Block/DUP, Exercise Config, Manual c1RM)* | Focused entirely on planning & configuration UX (`MesocycleSheet`, `PlanDetailsPage`, `ExerciseConfigSheet`, `ExerciseDetailsPage`). |
-| **Session 3** | **Phase 4** *(Active Workout, Live Back-Offs, Preview & Calculator)* | Focused entirely on execution-time UX (`useActiveWorkout`, `useWorkoutTracker`, `WorkoutPreviewSheet`, `WorkoutCalculatorPanel`). |
-| **Session 4** | **Phase 5** *(Summary Sheet Confirmation & Simplified Adherence)* | Focused on post-workout UX (`summary.ts`, `SummaryHero`, `CalibrationSummary`, `WorkoutSummarySheet`). |
-| **Session 5** | **Phase 6** *(Docs Sync, Cleanup, Tickets Review & Release)* | Final pass over `yafa-pwa/docs/`, `releases.json`, any open `docs/tickets/`, and full verification. |
+| Session       | Scope                                                                | Why Group Together                                                                                                                                                                                                                     |
+| :------------ | :------------------------------------------------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Session 1** | **Phase 1 + Phase 2** _(Teardown, Dexie v12, & Pure Engine Rebuild)_ | Schema changes and pure engine modules move in lockstep; ends with a clean, tested engine core and green `yarn type-check` / `yarn test:unit` (updating broken call sites minimally or stubbing where Phase 3–5 UI will replace them). |
+| **Session 2** | **Phase 3** _(Planning UI: Block/DUP, Exercise Config, Manual c1RM)_ | Focused entirely on planning & configuration UX (`MesocycleSheet`, `PlanDetailsPage`, `ExerciseConfigSheet`, `ExerciseDetailsPage`).                                                                                                   |
+| **Session 3** | **Phase 4** _(Active Workout, Live Back-Offs, Preview & Calculator)_ | Focused entirely on execution-time UX (`useActiveWorkout`, `useWorkoutTracker`, `WorkoutPreviewSheet`, `WorkoutCalculatorPanel`).                                                                                                      |
+| **Session 4** | **Phase 5** _(Summary Sheet Confirmation & Simplified Adherence)_    | Focused on post-workout UX (`summary.ts`, `SummaryHero`, `CalibrationSummary`, `WorkoutSummarySheet`).                                                                                                                                 |
+| **Session 5** | **Phase 6** _(Docs Sync, Cleanup, Tickets Review & Release)_         | Final pass over `yafa-pwa/docs/`, `releases.json`, any open `docs/tickets/`, and full verification.                                                                                                                                    |

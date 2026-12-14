@@ -11,8 +11,6 @@ export const WEEK_MS = 7 * DAY_MS;
 
 // --- Locked domain rules ---
 
-/** Default RPE the prescribed load aims for AND the rules judge against. */
-export const DEFAULT_TARGET_RPE = 8;
 /** Fraction the c1RM drops on a reset (−10%). */
 export const RESET_DROP = 0.1;
 

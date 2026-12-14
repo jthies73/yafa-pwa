@@ -4,7 +4,7 @@ import type { Set as LoggedSet } from "../db/types";
 //
 // Sets store the ADDED weight the user put on the bar/belt; the engine's
 // c1RM/e1RM space is the TOTAL load = added + bodyweightFactor × bodyweight.
-// Callers "lift" logged sets into total space right before matrix/fold math
+// Callers "lift" logged sets into total space right before matrix/catch-up math
 // and subtract the offset again before showing a weight to the user.
 //
 // Invariants (relied on across engine + analytics):

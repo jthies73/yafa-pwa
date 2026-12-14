@@ -52,7 +52,7 @@ export interface ChartSeries {
 
 /**
  * The active plan's mesocycle as a bucketing grid (anchored to the plan's
- * created_at, like engine/mesocycle.ts), or undefined when no active plan has
+ * created_at, like engine/periodization.ts), or undefined when no active plan has
  * one — the config UI uses this to disable the Mesocycle bucket option.
  */
 export async function activeMesocycleSpec(): Promise<

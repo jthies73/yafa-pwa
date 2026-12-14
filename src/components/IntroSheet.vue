@@ -16,18 +16,18 @@ interface Feature {
 const FEATURES: Feature[] = [
   {
     icon: "rpe-dial",
-    title: "RPE + RPE Matrix",
-    body: "Relies on RPE for autoregulation. Backed by a tuneable per-exercise RPE matrix.",
+    title: "RPE + Single c1RM Anchor",
+    body: "Prescribes loads from one training max per exercise via the RTS RPE matrix — you confirm every c1RM update.",
   },
   {
     icon: "layers",
-    title: "Progression Models",
-    body: "Linear, double progression, or top-set/back-off — set per lift.",
+    title: "Set Structures",
+    body: "Straight sets or top-set/back-off with live back-off derivation from your actual top set.",
   },
   {
     icon: "periodization",
-    title: "Mesocycles",
-    body: "Define your mesocycle structure. Weekly target shifts; volume stays yours.",
+    title: "Block & DUP Periodization",
+    body: "Shape training with customizable Focus Profiles and deloads; opt accessories in or out per slot.",
   },
   {
     icon: "c1rm",
@@ -57,7 +57,7 @@ const goToPlans = () => {
 </script>
 
 <template>
-  <AppBottomSheet v-model:open="open" title="Welcome to YAFA" fullHeight>
+  <AppBottomSheet v-model:open="open" title="Welcome to YAFA" full-height>
     <div class="flex flex-col gap-5 px-5 py-5">
       <div>
         <h2 class="text-xl font-bold text-text-h-light dark:text-text-h-dark">
@@ -113,7 +113,7 @@ const goToPlans = () => {
               <line x1="3" x2="21" y1="10" y2="10" />
               <path d="m9 16 2 2 4-4" />
             </svg>
-            <!-- RPE dial: two independent sliders (target vs. ceiling) -->
+            <!-- RPE dial: effort sliders -->
             <svg
               v-else-if="feature.icon === 'rpe-dial'"
               xmlns="http://www.w3.org/2000/svg"

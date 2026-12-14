@@ -2,137 +2,91 @@
 
 ![Yafa Logo](./public/favicon.svg)
 
-**YAFA** is a highly customizable workout companion designed to adapt to individual recovery constraints and training responses. YAFA prioritizes flexibility, autoregulation, and an evidence-based approach to fitness tracking.
+**YAFA** is an offline-first, RPE-based workout companion built for lifters who want predictable autoregulation and complete control over their training — not a canned program, not gamified.
 
-For Version 1 (V1), our primary focus is on **strength and hypertrophy progression** (Powerbuilding).
+For Version 1 (V1), the primary focus is **strength and hypertrophy progression** (Powerbuilding).
 
 ---
 
 ## 🏋️ Core Philosophy
 
-Unlike traditional fitness apps that lock users into rigid percentage-based programs, **nothing in YAFA is fixed**. The system adapts to the user's current physical state using established principles of exercise science:
+Instead of rigid percentage templates or opaque black-box heuristics, YAFA is built around a **small, orthogonal, transparent workout engine**:
 
-- **Progressive Overload**: Systematically increasing volume or intensity to drive neuromuscular and hypertrophic adaptations.
-- **Autoregulation**: Utilizing RPE (Rate of Perceived Exertion) and RIR (Reps in Reserve) to adjust daily loads based on immediate readiness and fatigue.
-- **Fatigue Management**: Structuring volume and progression to respect individual recovery capacities (e.g., sleep constraints, physiological stress).
-- **Flexible Calculations**: Dynamically generating sets, reps, and target weights based on user inputs, e1RM, and confgured progression models.
-
-### 🎛️ Cell-Based RPE Matrix
-
-The RPE-to-percentage engine is a fully editable grid of reps (1–10) × RPE (10 → 6), where each cell holds a target % of 1RM:
-
-- **Global Matrix**: A single global matrix is configured under **Settings** and persisted in the database (seeded once from the built-in evidence-based RTS defaults, then the source of truth). It can be reset to defaults at any time.
-- **Hierarchical Cascade**: Exercises inherit the global matrix by default. Toggling **"Overwrite RPE matrix"** in the exercise editor stores an exercise-specific grid; clearing the toggle reverts the exercise to inheriting global values.
-- **Granular Control**: When overriding, any single cell of the exercise-specific grid can be edited independently.
-- **Automatic Curve Learning**: After each qualifying session the exercise's grid is nudged toward demonstrated performance (see **Adaptive RPE Matrix Correction** below), which materializes a per-exercise override. Manual cell edits, by contrast, stay deliberately conservative — only the adjacent RPE columns in the same row are re-ordered, so a hand-edit never silently reshapes the whole grid.
+- **One strength anchor, one progression loop**: Every exercise has a single persisted `c1RM` (calculative 1RM, in total-load space).
+- **The lifter is always in control of `c1RM`**: Post-workout evaluation produces **proposals** rather than silent mutations. You confirm or skip every `c1RM` update on the summary sheet, and can edit, reset (−10%), or clear `c1RM` manually at any time.
+- **Periodization owns rep & RPE emphasis**: Plans support **None**, **Block**, or **DUP** periodization using customizable **Focus Profiles** (`targetReps`, `targetRpe`, deload volume scaling), and each routine slot opts in or out with a single `periodized` switch.
+- **Live performance drives in-session back-offs**: Top-set + back-off exercises derive back-off weights live from the **actual top set logged in that session**.
+- **Strict analytics firewall**: Adherence, PRs, and charts are read-only views over history and never mutate `c1RM`.
 
 ---
 
 ## ⚙️ Workout Engine Architecture
 
-YAFA's workout engine is highly modular, separating concerns into independently testable units: progression models, the RPE matrix + e1RM subsystem (including the c1RM catch-up and adaptive matrix correction), the regression/reset and mesocycle-modifier subsystems, and the per-session prescription pipeline. Everything except the thin persistence layer is a pure function, so the whole progression history can be replayed deterministically.
+YAFA's engine separates concerns into pure, Vue-free, independently testable modules (`src/engine/`) behind a thin Dexie orchestration layer (`src/engine/service.ts`). For deep technical documentation anchored to symbols and invariants, see [docs/index.md](./docs/index.md).
 
-### Core Concepts: c1RM vs. Demonstrated Capacity
+### Core Concepts: `c1RM` vs. Implied `e1RM`
 
-To decouple physiological day-to-day variance from prescribed weights, YAFA separates the persistent planning anchor from what a session actually demonstrates:
+- **`c1RM` (calculative 1RM)**: The single persistent planning anchor per exercise (stored in **total-load space** = added weight + bodyweight share, kept **unrounded**). Every prescribed weight derives from `c1RM × matrixPct(reps, targetRpe)` minus any bodyweight offset, rounded to `0.1 kg`.
+- **Implied / Demonstrated `e1RM`**: Computed from a logged set as `totalWeight ÷ matrixPct(reps, rpe)`. Used for analytics charts, PRs, live mid-session tools, and >±10% catch-up recalibration proposals — never used directly for prescriptions.
+- **Qualifying Sets**: Sets with `RPE ≥ 8`, `1 ≤ reps ≤ 10`, and positive total load. Only qualifying sets drive catch-up recalibrations and e1RM PRs/charts (cold-start seeding prefers qualifying sets and falls back to any usable set with RPE).
 
-- **`c1rm`** (calculative 1RM): the persistent planning anchor. Every weight prescription is computed from it. It rises by `weight_increment` on a success, can drop −10% on a reset, and can jump to track a large divergence (see **c1RM Catch-Up** below). It is kept **unrounded** — only the rendered prescribed weight is snapped to loadable increments — and is the only value progression persists.
-- **Demonstrated e1RM**: the e1RM _implied_ by a logged set, `set_weight ÷ rpe_matrix[reps][rpe]`, computed only for **qualifying sets** (RPE ≥ 8 AND reps ≤ 10). It is never used directly for prescriptions; it is the signal the catch-up and the matrix correction weigh against `c1rm` to decide whether the anchor or the curve has drifted.
+### Global RPE Matrix & Weight Math
 
-### Matrix-Derived Weights
-
-Weight is always `weight = c1rm × rpe_matrix[reps][rpe]`, rounded to loadable increments after any RPE-ceiling cap. `weight_increment` is what's added to `c1rm` on a success (a flat kg amount, or a percent of `c1rm`), never a direct load delta. The matrix maps `(reps, rpe)` to a percentage of 1RM (axes: reps 1–10, RPE 6.0–10.0 in 0.5 steps); off-grid RPE interpolates linearly between columns and clamps at the row endpoints (no extrapolation).
-
-### c1RM Catch-Up
-
-Because `c1rm` only nudges by one increment per success, it can fall far behind (or ahead of) true capacity — after a layoff, a peak, or a mis-seeded anchor. The **catch-up** corrects this in a single move:
-
-- After every session, a **demonstrated e1RM** is corroborated from that session's qualifying sets — a lone qualifying set (e.g. top-set programs) is used directly; with two or more, the single furthest-from-anchor set is dropped as a possible fluke and the next-furthest is used.
-- If that estimate diverges from `c1rm` by more than **±10%**, `c1rm` jumps **70% of the way** toward it immediately (fast convergence, not a per-session nibble).
-- When it fires it takes **full precedence** over the deterministic progression rules for that session: the regression streak clears and no reset is armed. Below the ±10% threshold the normal rules drive instead.
-
-### Adaptive RPE Matrix Correction
-
-Within the ±10% band — where a session broadly agrees with the anchor — the engine instead refines the _shape_ of the exercise's RPE curve so future prescriptions fit the lifter:
-
-1. It reframes the grid as a 1-D **reps-to-failure** axis, `n = reps + (10 − RPE)`, so cells representing the same effort are learned together.
-2. The representative set (same corroboration as the catch-up) gives a demonstrated fraction `pDemo = set_weight ÷ c1rm`. Each cell is nudged toward it with a slow learning rate (0.1) through a triangular kernel that fades over a radius of 3 in `n`-space.
-3. A safety rule forbids _raising_ the percentage for rep counts higher than were actually performed, and the grid is re-checked for monotonicity afterward (% rises with RPE, falls with reps).
-4. The correction is applied **last** — after the session's own prescription, evaluation, and catch-up — so it only shapes _future_ sessions, and it persists as a per-exercise matrix override.
-
-### Per-Session Prescription Pipeline
-
-For each exercise in a workout, prescriptions are calculated dynamically:
-
-1. **Resolve base targets** from the progression model.
-2. **Apply Mesocycle Modifiers** — additive shifts to the _targets_ (RPE and reps), never a direct load multiplier; the load re-renders from the shifted targets. Deload weeks are just weeks whose focus eases those targets. Only fields not locked in the `ExerciseConfigSheet` are touched (see **Periodization & Mesocycles** below).
-3. **Consume a pending reset** — if a reset is armed, `c1rm` is dropped 10% once before rendering (this happens at workout start, not while previewing).
-4. **Subtract session fatigue** — a transient reduction off the anchor when earlier exercises in the session tax the same muscles (see **Session Fatigue Reduction** below).
-5. **Compute weight** from the matrix using the (possibly fatigue-reduced) anchor and the final reps/RPE.
-6. **Top Set + Back-Off**: Compute the top set, then recalculate back-off loads from the top-set weight every session.
-
-All targets are clamped to sensible limits (sets ≥ 1, reps ≥ 1, RPE ≤ 10).
-
-### Session Fatigue Reduction
-
-Exercises later in a session don't start fresh. Each exercise can configure a **Fatigue Reduction** — a maximum amount (kg or % of `c1rm`, default 10%; 0 disables it) shaved off the anchor before its loads render. The reduction is purely **muscle-overlap based** (an RPE-driven scaling was considered and discarded): each prior exercise contributes `base × muscle-overlap tier`, with the **largest candidate winning** (never a sum).
-
-- **Overlap ladder** (current exercise's role weighs heavier): its primary muscle was a prior exercise's primary → **100%** of base; primary←secondary → **75%**; secondary←primary → **50%**; secondary←secondary → **25%**; no overlap → nothing.
-
-Priors are the exercises earlier in routine order, so the reduction is known at prescription time and the preview already shows the reduced loads. Post-session evaluation re-renders this same baseline with fatigue accounted for, so outcomes are judged against the weights that were actually prescribed.
-
-The reduction is session-transient: it shapes rendered loads only and never moves the stored `c1rm`. When a set is logged, a green-dot proposal can still surface if the demonstrated capacity differs materially from the prescribed load — accepting it recalibrates the exercise's remaining sets to that capacity.
+- YAFA uses a single global RTS-based **RPE matrix** covering **reps 1–15 × RPE 6.0–10.0** (in `0.5` steps), viewable read-only under **Settings**.
+- Lookups match integer rep rows exactly, interpolate linearly on the RPE axis, and clamp at grid boundaries (no extrapolation).
+- **Bodyweight Exercises**: Exercises can specify a `bodyweightFactor` (0–100%). Stored set weights are always **added weight** (`0` = bodyweight, negative = assistance), while `c1RM` and e1RMs live in **total-load space**. Editing `bodyweightFactor` transactionally re-bases `c1RM` so prescribed added weights stay continuous.
 
 ---
 
-## 📈 Progression Models
+## 📈 Set Structures & Unified Progression
 
-Each exercise is assigned a single progression model that dictates how `c1rm` adapts. Every session resolves to one of three outcomes — **success**, **hold**, or **regression** — judged deterministically against the _originally prescribed_ weight. For multi-set models the **worst set** (highest RPE, tie-break fewest reps) decides a regression, while a success requires _every_ set; a set logged without an RPE can neither confirm a success nor trigger a regression, so it falls through to a hold.
+Each routine slot embeds a clean flat config with **two set structures** and **two opt-in switches**:
 
-### 1. Linear Progression (LP)
-
-- **Application**: Main compound lifts during strength peaking.
-- **Outcome logic**:
-  - **Success**: every set hits `reps ≥ target_reps` at `rpe ≤ target_rpe` and the prescribed weight → `c1rm += weight_increment`; clear the regression streak.
-  - **Regression**: the worst set is at the prescribed weight with `reps ≤ target_reps` but `rpe > target_rpe` (grinding) → increment the regression streak.
-  - **Hold**: anything in between → no change.
-
-### 2. Double Progression
-
-- **Application**: Hypertrophy-focused accessory movements.
-- **Outcome logic**:
-  - **Success**: every set reaches `max_reps` and the worst set stays `≤ target_rpe` → `c1rm += weight_increment`; reset the rep cursor to `min_reps`.
-  - **Regression**: the worst set bottomed out at `≤ min_reps` while grinding (`rpe + 1 > target_rpe`) → increment the regression streak.
-  - **Hold**: otherwise → advance the rep-target cursor one step toward `max_reps` at the same weight.
-
-### 3. Top Set + Back-Off
-
-- **Application**: Primary strength lifts requiring high-intensity exposure.
-- **Outcome logic**: only the **top set** drives progression.
-  - **Success**: top set `reps ≥ target_reps` at `rpe ≤ target_rpe` (judged on reps + RPE, no weight clause) → `c1rm += weight_increment`; clear the streak.
-  - **Regression**: top set at the prescribed weight with `reps ≤ target_reps` and `rpe > target_rpe` → increment the streak.
-  - Back-off sets never drive progression, but every qualifying set (top _or_ back-off) still feeds the RPE-matrix correction.
+1. **Straight Sets (`straight`)**:
+   - Prescribes `targetSets` working sets at `(targetReps, targetRpe)`.
+   - **Cold start**: Completing Set 1 auto-fills remaining empty rows from its implied e1RM.
+   - **Green-dot represcription**: If a logged set shifts the implied weight for the next pending set by more than ±2.5 kg, a clickable green dot offers a today-only load adjustment (never touches `c1RM`).
+   - **Evaluation**: Hit every prescribed set at prescribed weight (±2.5 kg), `actualReps ≥ targetReps`, and `actualRpe ≤ targetRpe` → proposes **`progress`** (`c1RM + weightIncrement`, flat kg or compounding %). If the worst set misses reps or overshoots RPE at prescribed weight → proposes **`reset_recommended`** (−10%, unchecked by default).
+2. **Top Set + Back-Off (`topset_backoff`)**:
+   - Prescribes 1 top set at `(targetReps, targetRpe)` plus `backOffSets` sets at explicit `backOffReps` (no target RPE).
+   - **Live Back-Off Derivation**: Before the top set is logged, back-off rows show provisional weights (`−percentageDrop` from the prescribed top set). The instant you complete or edit the top set, all incomplete back-off rows recalculate automatically from your **actual logged top-set total load** (already-completed back-offs are never overwritten).
+   - **Evaluation**: Only the **top set** judges success or regression; back-offs never block progression or trigger resets.
+3. **Slot Toggles**:
+   - **`drivesProgression`** (default on): Turn off for accessories or secondary slots that should still read `c1RM` for prescribed weights without generating progression or reset proposals.
+   - **`periodized`** (default on when the plan is periodized): Opts the slot into active plan periodization. When off, plan periodization — including deload weeks — leaves the slot strictly untouched.
 
 ---
 
-## 🛑 Regression Tracking & Reset
+## ✅ Post-Workout Evaluation & User-Confirmed `c1RM` Updates
 
-A regression never changes the load on the spot — it arms a counter, so a single bad day can't derail progression. The same `regression_streak` is shared across all models (each one's own rules decide what counts as a regression).
+Finishing a workout never silently rewrites your training maxes:
 
-- **Arming**: each consecutive regression increments `regression_streak`. The **3rd** consecutive regression sets `reset_pending`. `c1rm` is _not_ dropped during evaluation.
-- **Consuming**: the _next_ prescription applies the reset — `c1rm × 0.9` (−10%) — and clears both the streak and the flag. This two-phase timing is why a regression session shows no load change until the following workout, and why the lighter weight re-renders only then.
-- **Recovery**: a success or a hold anywhere in the streak clears it. The [catch-up](#c1rm-catch-up) can also clear it outright — when demonstrated capacity has clearly moved past ±10%, it overrides the reset bookkeeping entirely. The −10% reset is therefore the fallback for _sustained, small_ regressions that stay within the catch-up band.
+1. **Pure Read-Only Evaluation**: After the workout saves, the engine evaluates every `drivesProgression` slot against its **original prescription** (at workout-start periodization and bodyweight) and generates at most one `ProgressionProposal` per exercise:
+   - **Calibrated (`seed`, checked by default)**: Cold-start seed from the best qualifying set (relaxed fallback).
+   - **Recalibrated (`recalibrate`, checked by default)**: If corroborated demonstrated e1RM diverges from `c1RM` by more than **±10%**, proposes closing **70%** of the gap in one move (takes precedence over normal rules).
+   - **Progressed (`progress`, checked by default)**: Adds `weightIncrement` (kg or %) on a non-deload win.
+   - **Missed Target — Reset? (`reset_recommended`, unchecked by default)**: Proposes a **−10%** drop on a non-deload miss so one bad day never silently lowers `c1RM`, while keeping a reset one tap away.
+   - **Deload Weeks**: Suppress normal increments and reset recommendations (only `seed` or >±10% `recalibrate` can propose).
+2. **Confirm on Summary Sheet**: Review every proposal with an **Accept / Skip** toggle and tap **Save & Done** to commit only accepted updates transactionally (or dismiss to leave all `c1RM`s unchanged).
+3. **Manual Control Anytime**: Edit `c1RM`, tap **Reset −10%**, or clear back to cold start directly from any Exercise Details page or the Workout Preview sheet.
 
 ---
 
-## 📅 Periodization & Mesocycles
+## 📅 Periodization (None, Block & DUP)
 
-YAFA supports structuring training blocks into **Mesocycles** using the visual `MesocycleSheet` component. Users can plan out multiple weeks where each week is assigned a specific training focus.
+Plans support three periodization modes in `MesocycleSheet`:
 
-### Mesocycle Features
+- **None**: Every slot uses its own configured sets, reps, and RPE.
+- **Block**: An ordered cycle of weeks (`FocusProfile[]`) — e.g. Hypertrophy → Strength → Peaking → Deload — with customizable reps, RPE, and volume multiplier per week, plus manual current-week override (with optional Monday alignment).
+- **DUP (Daily Undulating Periodization)**: Each routine owns its own customizable `FocusProfile` (e.g. Upper Hypertrophy `10 @ 8.0` vs. Heavy Strength `5 @ 8.5`), with optional periodic deload weeks (`deloadEveryNWeeks`) that preserve each routine's working reps while easing RPE (`6.5`) and halving set volume (`0.5×`, min 1 set).
 
-- **Week-by-Week Focus Allocation**: Assign specific training phases (e.g., Hypertrophy, Strength, Peaking, Deload) to each week.
-- **Target Shifts, Not Load Multipliers**: a week's focus shifts an exercise's **RPE and rep targets** _additively_ (e.g. strength raises target RPE and trims reps; a deload eases both), and the prescribed load then re-renders from those shifted targets via the matrix. Working-set counts are left as configured — volume is not auto-periodized. The shift wraps around a repeating cycle, and any field the user locked (or that a given model never periodizes) is left untouched.
+---
+
+## 📊 Analytics & Simplified Adherence
+
+- **Adherence Score**: Simple prescribed-set completion ratio (`completedPrescribedSets / totalPrescribedSets × 100`, capped at 100% per exercise; omitted on ad-hoc workouts with 0 prescribed sets). Extra sets and weight/rep/RPE differences do not penalize adherence.
+- **Personal Records**: Tracks **e1RM PRs** (total-load space using workout-time bodyweight) and **Volume PRs** against prior history.
+- **Custom Charts & CSV Export**: Configure global, muscle-group, exercise, or body-measurement charts bucketed by session, week, month, or mesocycle/deload cycle, and export any chart to CSV with an Excel/Sheets rebuild guide.
 
 ---
 
@@ -140,7 +94,6 @@ YAFA supports structuring training blocks into **Mesocycles** using the visual `
 
 YAFA is **offline-first** — everything lives in IndexedDB on the device. A single portable **`backup.json`** is the way to safeguard or move it.
 
-- **Export** writes one `backup.json` holding exercises, routines, plans, workouts, body measurements, analytics charts and portable settings (theme, units, chart timeframes).
-- **Import** is a **non-destructive merge**: records are matched by id and upserted, so re-importing the same file (or one that overlaps existing data) never duplicates anything and never deletes data that is only on this device.
-- **Resilient workouts**: because logged workouts can't be recreated by hand, the backup also stores them in a forgiving, name-keyed raw form (`exercise name → [{ timestamp, reps, weight, rpe }]`). If the structured workouts can't be restored (corrupt shape, an exercise that no longer resolves), YAFA falls back to this raw copy — recreating any missing exercises with a default config and rebuilding **one workout per calendar day**. The originating routine can't be recovered from raw, so those sessions are left under an unknown routine.
-- **Per-chart CSV**: any analytics chart can be exported as a CSV that lists its configuration and includes a short step-by-step guide for rebuilding the chart in Excel or Google Sheets.
+- **Export** writes one `backup.json` holding exercises, routines, plans, workouts, body measurements, analytics charts, `progressionStates`, and portable settings (theme, units, chart timeframes).
+- **Import** is a **non-destructive, idempotent merge** that automatically migrates older pre-v13 backups into the current schema on import without duplicating or deleting local-only data.
+- **Resilient workouts**: Backups also include a name-keyed raw fallback (`exercise name → [{ timestamp, reps, weight, rpe }]`). If structured workouts can't be restored, YAFA reconstructs missing exercises and rebuilds **one workout per calendar day** under an unknown routine.

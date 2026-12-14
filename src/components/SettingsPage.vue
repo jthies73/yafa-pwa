@@ -263,8 +263,8 @@ const deleteAllData = async () => {
             <p
               class="text-xs text-text-light dark:text-text-dark opacity-60 mt-1"
             >
-              Target % of 1RM per reps × RPE. Exercises without a custom
-              override inherit these values.
+              Target % of 1RM per reps × RPE used across all exercises for
+              prescriptions and e1RM estimates.
             </p>
           </div>
         </div>

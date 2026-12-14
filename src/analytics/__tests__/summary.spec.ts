@@ -2,7 +2,7 @@ import { describe, it, expect } from "vitest";
 import type { Exercise, Set as LoggedSet, Workout } from "../../db/types";
 import { computeWorkoutSummary, type SummaryInput } from "../summary";
 
-// A "perfect" set by default — hits its target reps, weight and RPE (0 penalty).
+// A default completed set matching its prescribed targets.
 let nextId = 0;
 const set = (overrides: Partial<LoggedSet> = {}): LoggedSet => ({
   id: `set-${++nextId}`,

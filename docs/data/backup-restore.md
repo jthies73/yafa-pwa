@@ -4,7 +4,7 @@ aliases: [Import Export, Backup, backup.json]
 tags: [yafa/data]
 area: data
 order: 2
-updated: 2026-07-09
+updated: 2026-12-14
 ---
 
 # Backup & Restore
@@ -26,7 +26,8 @@ Because everything is on-device, a single portable **`backup.json`** is the only
 ```mermaid
 flowchart TD
     FILE["backup.json or .zip"] --> PARSE["parseBackupFile"]
-    PARSE --> PREVIEW["previewImport<br/>(dry-run: new/updated counts)"]
+    PARSE --> NORM["normalizeBackupData<br/>(v13 migrations + Bodyweight protection)"]
+    NORM --> PREVIEW["previewImport<br/>(dry-run: new/updated counts)"]
     PREVIEW --> CONFIRM["user confirms in ImportExportSheet"]
     CONFIRM --> SETTINGS["apply portable settings"]
     SETTINGS --> MERGE["idempotent bulkPut merge<br/>(all non-workout tables)"]
@@ -41,16 +42,16 @@ flowchart TD
 Stages, with anchors:
 
 1. **Parse** — `parseBackupFile` (`src/db/backup.ts`) accepts `.json` or `.zip` (extracts `backup.json`).
-2. **Preview** — `previewImport` (`src/db/backup.ts`) dry-runs the whole import: `diffEntities` (`src/db/backup.ts`) classifies each record as new/updated/unchanged by deep-equal, and the workout section reports one of four modes: `structured`, `reconstructed`, `unrecoverable`, or `empty` — the reconstruction is dry-run to count without writing.
-3. **Normalize** — `normalizeBackupData` (`src/db/backup.ts`, pure) runs before both preview and merge: it backfills `exercise.bodyweightFactor ??= 0` and re-protects the Bodyweight system type, so importing an old backup can't strip migration-stamped fields ([[bodyweight]]).
-4. **Merge** — `importData` (`src/db/backup.ts`) validates `app === "yafa"`, applies settings first, then upserts every non-workout table by id via `bulkPut`. Re-importing the same file (or one that overlaps existing data) never duplicates and never deletes.
+2. **Normalize** — `normalizeBackupData` (`src/db/backup.ts`, pure) runs before **both** preview and merge: it passes exercises, routines, plans, and progression states through the shared Dexie v13 migration helpers (`migrateExerciseRecord`, `migrateRoutineRecord`, `migratePlanRecord`, `migrateProgressionStateRecord` in `src/db/migrations.ts`) and re-protects the Bodyweight system type (`isSystem = true`). Importing a pre-v13 backup automatically strips removed fields (`rpeMatrix`, `regressionStreak`, `resetPending`, `doubleRepCursor`, `rpeCeiling`, fatigue fields, `lockedFields`), flattens legacy progression configs into `setStructure`/`drivesProgression`/`periodized`, upgrades plans to `periodizationMode` + `FocusProfile[]`, and backfills `bodyweightFactor ??= 0` — preventing old backups from clobbering migrated local records or showing spurious diffs.
+3. **Preview** — `previewImport` (`src/db/backup.ts`) dry-runs the whole import: `diffEntities` (`src/db/backup.ts`) classifies each record as new/updated/unchanged by deep-equal, and the workout section reports one of four modes: `structured`, `reconstructed`, `unrecoverable`, or `empty` — the reconstruction is dry-run to count without writing.
+4. **Merge** — `importData` (`src/db/backup.ts`) validates `app === "yafa"`, normalizes, applies settings first, then upserts every non-workout table by id via `bulkPut`. Re-importing the same file (or one that overlaps existing data) never duplicates and never deletes.
 5. **Workouts with fallback** — `importWorkouts` (internal, `src/db/backup.ts`): structured workouts are shape-checked by `assertStructuredWorkoutsValid` (`src/db/backup.ts`) — ids, timestamps, set shapes, and that every `exerciseId` resolves. On any validation failure (or a legacy backup with no structured list), it falls back to `reconstructWorkoutsFromRaw` (`src/db/rawWorkouts.ts`).
 
 ## Raw reconstruction semantics
 
 `reconstructWorkoutsFromRaw` rebuilds what it can and is honest about what it can't:
 
-- **Exercises** are matched by normalized name; missing ones are recreated with a default config and empty muscle groups.
+- **Exercises** are matched by normalized name; missing ones are recreated with empty muscle groups and `bodyweightFactor: 0`.
 - **Sets** are grouped into **one workout per local calendar day** — the raw form has no session boundaries, so a day is the safest unit.
 - **Routines are unrecoverable** from raw data, so reconstructed sessions are filed under the `UNKNOWN_ROUTINE_ID` sentinel (`src/db/rawWorkouts.ts`).
 - Days already present on the imported routine are skipped, keeping re-import idempotent.
@@ -59,14 +60,14 @@ Stages, with anchors:
 
 | Entity                                                               | Keyed by                      | Conflict rule                                               |
 | -------------------------------------------------------------------- | ----------------------------- | ----------------------------------------------------------- |
-| Exercises, routines, plans, charts, measurements, progression states | `id`                          | `bulkPut` upsert — incoming wins, local-only rows untouched |
+| Exercises, routines, plans, charts, measurements, progression states | `id` (`exerciseId` for state) | `bulkPut` upsert — incoming wins, local-only rows untouched |
 | Structured workouts                                                  | `id`                          | Upsert after shape validation                               |
 | Reconstructed workouts                                               | exercise name + calendar day  | Skip days that already exist                                |
 | Settings                                                             | allowlisted localStorage keys | Incoming wins                                               |
 
 ## What restore does NOT do
 
-Restore never re-runs progression: `ProgressionState` travels as plain data, and no [[concepts#Fold|fold]] happens on import. If progression state is absent from a backup, anchors are re-seeded lazily from history the next time an exercise is prescribed/evaluated — see [[applying-results#History seeding and cold start|applying-results]].
+Restore never runs progression evaluation: `ProgressionState` travels as plain data. If `progressionStates` is absent from an older backup, exercises simply start in [[concepts#Cold start|cold start]] (`c1rm: null`) and propose a seed on their next completed session (or the lifter can set `c1RM` manually on `ExerciseDetailsPage.vue`).
 
 ## UI
 
@@ -74,12 +75,13 @@ Restore never re-runs progression: `ProgressionState` travels as plain data, and
 
 ## Key functions
 
-| Function                        | File                    | Note                                      |
-| ------------------------------- | ----------------------- | ----------------------------------------- |
-| `exportData`                    | `src/db/backup.ts`      | Full export incl. settings + raw fallback |
-| `importData`                    | `src/db/backup.ts`      | Idempotent merge entry point              |
-| `previewImport`                 | `src/db/backup.ts`      | Dry-run diff + workout mode               |
-| `assertStructuredWorkoutsValid` | `src/db/backup.ts`      | Gate between structured and raw paths     |
-| `parseBackupFile`               | `src/db/backup.ts`      | `.json` / `.zip` handling                 |
-| `buildRawWorkouts`              | `src/db/rawWorkouts.ts` | Structured → raw flattening at export     |
-| `reconstructWorkoutsFromRaw`    | `src/db/rawWorkouts.ts` | Raw → one-workout-per-day recovery        |
+| Function                        | File                    | Note                                         |
+| ------------------------------- | ----------------------- | -------------------------------------------- |
+| `exportData`                    | `src/db/backup.ts`      | Full export incl. settings + raw fallback    |
+| `importData`                    | `src/db/backup.ts`      | Idempotent merge entry point                 |
+| `normalizeBackupData`           | `src/db/backup.ts`      | Shared v13 schema upgrade + Bodyweight guard |
+| `previewImport`                 | `src/db/backup.ts`      | Dry-run diff + workout mode                  |
+| `assertStructuredWorkoutsValid` | `src/db/backup.ts`      | Gate between structured and raw paths        |
+| `parseBackupFile`               | `src/db/backup.ts`      | `.json` / `.zip` handling                    |
+| `buildRawWorkouts`              | `src/db/rawWorkouts.ts` | Structured → raw flattening at export        |
+| `reconstructWorkoutsFromRaw`    | `src/db/rawWorkouts.ts` | Raw → one-workout-per-day recovery           |

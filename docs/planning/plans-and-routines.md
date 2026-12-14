@@ -4,12 +4,12 @@ aliases: [Plans, Routines, Exercise Config, RoutineExerciseConfig]
 tags: [yafa/planning]
 area: planning
 order: 1
-updated: 2026-08-01
+updated: 2026-12-14
 ---
 
 # Plans & Routines
 
-The planning hierarchy is **Plan → Routine → exercise slot → progression config**. A `Plan` owns an ordered list of routine ids and (optionally) a mesocycle; a `Routine` owns an ordered list of exercise slots; each slot optionally embeds a `RoutineExerciseConfig` — the progression contract the engine reads. Entity shapes and referential-integrity cascades are covered in [[data-model]]; this doc covers how a stored config becomes the _effective_ config, and which planning-UI details are load-bearing.
+The planning hierarchy is **Plan → Routine → exercise slot → slot config**. A `Plan` owns an ordered list of routine ids and a periodization configuration (`none` | `block` | `dup`); a `Routine` owns an ordered list of exercise slots; each slot optionally embeds a flat `RoutineExerciseConfig` — the contract the engine reads. Entity shapes and referential-integrity cascades are covered in [[data-model]]; this doc covers how a stored config becomes the _effective_ config, and which planning-UI details matter.
 
 ## Config resolution
 
@@ -17,48 +17,45 @@ Where the numbers a prescription uses actually come from:
 
 ```mermaid
 flowchart LR
-    STORED["stored RoutineExerciseConfig<br/>(embedded in routine slot)"] --> NORM["normalizeProgressionParams<br/>(backfill from defaults)"]
-    NORM --> MESO["applyMesoToParams<br/>(week focus shift, honoring lockedFields)"]
-    MESO --> EFF["effective params"]
+    STORED["stored RoutineExerciseConfig<br/>(embedded in routine slot)"] --> NORM["normalizeSlotConfig<br/>(backfill defaults)"]
+    NORM --> PER["applyFocusProfile<br/>(if plan periodized & slot.periodized)"]
+    PER --> EFF["EffectiveSlotConfig"]
     EFF --> PRESC["prescribeExercise"]
 ```
 
-1. **Stored config** — `RoutineExerciseConfig` (`src/db/types.ts`): `progressionModel`, `progressionParams`, `lockedFields?`. Configs are embedded in the routine document, so old records may lack newer fields.
-2. **Normalization** — `normalizeProgressionParams` (`src/config/progression.ts`) merges `DEFAULT_PROGRESSION_PARAMS` with the saved params at **every read boundary** (config sheet, preview, engine service). Details in [[progression-models#Defaults and normalization|progression-models]].
-3. **Periodization** — `applyMesoToParams` shifts RPE/rep targets per the active week's [[concepts#Mesocycle focus|focus]], skipping [[concepts#lockedFields|locked fields]]. Details in [[mesocycles]].
-4. The result feeds the [[prescription-pipeline]].
+1. **Stored config** — flat `RoutineExerciseConfig` (`src/db/types.ts`): `setStructure`, `targetSets`, `targetReps`, `targetRpe`, optional top-set fields (`backOffSets`, `backOffReps`, `percentageDrop`), `weightIncrement`, `incrementUnit`, `drivesProgression`, and `periodized`.
+2. **Normalization** — `normalizeSlotConfig` (`src/config/progression.ts`) merges `DEFAULT_SLOT_CONFIG` / `DEFAULT_TOPSET_EXTRAS` with the saved config at **every read boundary** (config sheet, preview, periodization engine). Details in [[progression-models#Defaults and normalization|progression-models]].
+3. **Periodization** — `resolveFocusProfile` locates the active [[concepts#Focus Profile|Focus Profile]] for the plan + routine + timestamp, and `applyFocusProfile` applies it when `slot.periodized === true` (leaving `periodized === false` slots untouched). Details in [[mesocycles]].
+4. The resulting `EffectiveSlotConfig` feeds the [[prescription-pipeline]].
 
-⚠️ `RoutineExerciseConfig` also declares loose top-level mirror fields (`targetSets`, `minReps`, …). These are **vestigial** — seed data populates some, but the engine reads only `progressionParams`.
+## Exercise order & duplicate slots
 
-## Exercise order is load-bearing
+The drag-to-reorder in `RoutineDetailsPage.vue` (via `useSortableList`, persisted by `persistExercises`) defines the order cards appear in the workout preview and active tracker.
 
-The drag-to-reorder in `RoutineDetailsPage.vue` (via `useSortableList`, persisted by `persistExercises`) doesn't just change display order: **slot order defines the fatigue priors**. `priorsBySlot` (`src/engine/fatigue.ts`) walks the routine in order so each slot sees the muscle profiles of every earlier slot — moving an exercise up or down changes the loads of exercises after it. See [[fatigue-and-slots#Slot priors|fatigue-and-slots]].
-
-Duplicate slots of the same exercise are allowed and are treated as distinct slots throughout ([[concepts#Slot alignment|slot alignment]]) — a repeated exercise even counts as its own fatigue prior.
+Duplicate slots of the same exercise in one routine are allowed and remain **distinct ordered slots** throughout prescription, live tracking, snapshots, and evaluation ([[concepts#Slot alignment|slot alignment]]). For example, a routine can include Heavy Bench (`topset_backoff`, `drivesProgression: true`) followed later by Pause Bench or Light Bench (`straight`, `drivesProgression: false`, `periodized: false`). See [[slot-alignment]].
 
 ## Invariants
 
 - **Single active plan** — activating a plan deactivates all others (`setPlanActive`, transaction-guarded; see [[data-model#Repository layer|data-model]]).
-- **Cascade integrity** — deleting plans/routines/exercises never leaves dangling references ([[data-model#Repository layer|data-model]]).
-- **Periodization is plan-scoped** — a routine is only periodized when _some plan containing it_ has a non-empty mesocycle. `RoutineDetailsPage.vue` computes `periodizationEnabled` exactly this way and passes it down to gate the lock toggles.
-- **Mesocycle edits are isolated** — `MesocycleSheet` edits a deep clone and persists via `setPlanMesocycle`, separate from plan name/description updates.
+- **Cascade integrity** — deleting plans/routines/exercises never leaves dangling references (`deleteRoutine` also cleans DUP `routineFocuses[id]`; see [[data-model#Repository layer|data-model]]).
+- **Periodization is plan-scoped** — a routine is periodized when its owning plan (active plan wins) has `periodizationMode !== "none"`. `RoutineDetailsPage.vue` computes `periodizationEnabled` this way and passes it down to gate the **Follow Plan Periodization** (`periodized`) toggle and active Focus Profile preview in `ExerciseConfigSheet.vue`.
+- **Periodization edits are isolated** — `MesocycleSheet.vue` edits a local clone of mode, weeks/routine focuses, deload interval, and week override, persisting via `setPlanPeriodization` and `setPlanWeekOverride` separately from plan name/description updates.
 
 ## Planning UI
 
 (Full component map: [[index#UI surface map|index]].)
 
-- **`PlanDetailsPage.vue`** — plan hub: activate (`setPlanActive`), edit, delete, create routines into the plan (`createRoutine(input, planId)`), open `MesocycleSheet`, and render the focus breakdown ("2 Hypertrophy · 2 Strength · …").
-- **`RoutineDetailsPage.vue`** — slot list with drag-reorder, add/edit/remove exercises, and the entry point to per-slot config.
-- **`ExerciseConfigSheet.vue`** — the config editor: segmented progression-model picker (switching models resets params to that model's defaults and clears locks), per-model fields, an Advanced section (target RPE, RPE ceiling, increment, fatigue reduction — the latter two via `WeightIncrementField.vue`, which handles the kg-vs-percent duality of `WeightIncrementUnit`), `LockToggle.vue` beside each lockable field (only when `periodizationEnabled`), the exercise's global notes, and the embedded matrix editor. Field semantics live in [[progression-models]]; the matrix editor in [[rpe-matrix#Manual editing|rpe-matrix]].
-- Config saves replace the slot's embedded config; exercise notes save separately (`updateExerciseNotes`) since they belong to the `Exercise`, not the slot.
+- **`PlanDetailsPage.vue`** — plan hub: activate (`setPlanActive`), edit, delete, create routines into the plan (`createRoutine(input, planId)`), open `MesocycleSheet.vue`, and render the periodization summary (Block focus breakdown + chart, or DUP per-routine focus pills and deload cadence).
+- **`RoutineDetailsPage.vue`** — slot list with drag-reorder, add/edit/remove exercises, badges for set structure, progression opt-out, and fixed (non-periodized) slots, and the entry point to per-slot config.
+- **`ExerciseConfigSheet.vue`** — the slot config editor: segmented `SetStructure` picker (`Straight Sets` / `Top Set + Back-Off`), target sets/reps/RPE (plus `backOffSets`, explicit `backOffReps`, and `percentageDrop` for top-set slots), `WeightIncrementField.vue` (kg or % of `c1RM`), the `drivesProgression` and `periodized` toggles, a live `ProgressionPreviewCard.vue`, and the exercise's global notes. Field semantics live in [[progression-models]].
+- Config saves replace the slot's embedded `RoutineExerciseConfig`; exercise notes save separately (`updateExerciseNotes`) since they belong to the `Exercise`, not the slot.
 
 ## Key functions
 
 | Function                                           | File                                    | Note                                            |
 | -------------------------------------------------- | --------------------------------------- | ----------------------------------------------- |
-| `normalizeProgressionParams`                       | `src/config/progression.ts`             | Read-time backfill — see [[progression-models]] |
-| `priorsBySlot`                                     | `src/engine/fatigue.ts`                 | Routine order → fatigue priors                  |
+| `normalizeSlotConfig`                              | `src/config/progression.ts`             | Read-time backfill — see [[progression-models]] |
 | `setPlanActive`                                    | `src/db/repository.ts`                  | Single-active invariant                         |
-| `setPlanMesocycle`                                 | `src/db/repository.ts`                  | Persists periodization weeks                    |
+| `setPlanPeriodization` / `setPlanWeekOverride`     | `src/db/repository.ts`                  | Persists None / Block / DUP & week override     |
 | `createRoutine`                                    | `src/db/repository.ts`                  | Optionally appends to a plan's `routineIds`     |
 | `handleSaveConfig` / `persistExercises` (internal) | `src/components/RoutineDetailsPage.vue` | Slot insert/replace + ordered persistence       |

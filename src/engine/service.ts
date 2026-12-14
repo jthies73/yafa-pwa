@@ -53,6 +53,7 @@ export interface ExercisePreview {
   effectiveConfig: EffectiveSlotConfig;
   c1rm: number | null;
   prescription: ExercisePrescription;
+  bodyweightFactor?: number;
   bodyweightOffsetKg: number;
   bodyweightMissing: boolean;
 }
@@ -72,6 +73,7 @@ export interface WorkoutPreview {
   routineId: string;
   routineName: string;
   periodization: PeriodizationPosition | null;
+  bodyweightKg: number | null;
   exercises: ExercisePreview[];
 }
 
@@ -191,6 +193,7 @@ export async function previewWorkout(
       effectiveConfig: effective,
       c1rm: state.c1rm,
       prescription,
+      bodyweightFactor: exercise.bodyweightFactor,
       bodyweightOffsetKg: offsetKg,
       bodyweightMissing:
         (exercise.bodyweightFactor ?? 0) > 0 && ctx.bodyweight == null,
@@ -201,6 +204,7 @@ export async function previewWorkout(
     routineId,
     routineName: routine.name,
     periodization: position,
+    bodyweightKg: ctx.bodyweight ?? null,
     exercises,
   };
 }

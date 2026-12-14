@@ -1,7 +1,9 @@
 <script setup lang="ts">
 import { ref, watch, computed } from "vue";
-import type { SetStructure } from "../db/types";
-import { FOCUS_META } from "../config/periodization";
+import { useRouter } from "vue-router";
+import type { PeriodizationMode, SetStructure } from "../db/types";
+import { resetExerciseC1rm, setExerciseC1rm } from "../db/repository";
+import { FOCUS_META, formatFocusProfile } from "../config/periodization";
 import type { PrescribedSet } from "../engine/prescription";
 import {
   previewWorkout,
@@ -9,10 +11,11 @@ import {
   type WorkoutPreview,
 } from "../engine/service";
 import AppBottomSheet from "./AppBottomSheet.vue";
-import ModifierArrow from "./ModifierArrow.vue";
+import ExerciseC1rmCard from "./ExerciseC1rmCard.vue";
 import InfoIcon from "./InfoIcon.vue";
 import { useWeightUnit } from "../composables/useWeightUnit";
 
+const router = useRouter();
 const { label: weightUnit, format: fmtWeight } = useWeightUnit();
 
 const props = defineProps<{
@@ -27,18 +30,27 @@ const emit = defineEmits<{
 
 const preview = ref<WorkoutPreview | null>(null);
 const loading = ref(false);
+// Index of the exercise card whose inline c1RM editor is currently expanded.
+const editingC1rmIndex = ref<number | null>(null);
+
+async function loadPreview(id: string, showSkeleton: boolean) {
+  if (showSkeleton) {
+    loading.value = true;
+    preview.value = null;
+  }
+  try {
+    preview.value = await previewWorkout(id);
+  } finally {
+    if (showSkeleton) loading.value = false;
+  }
+}
 
 watch(
   [open, () => props.routineId],
-  async ([isOpen, id]) => {
+  ([isOpen, id]) => {
+    editingC1rmIndex.value = null;
     if (!isOpen || !id) return;
-    loading.value = true;
-    preview.value = null;
-    try {
-      preview.value = await previewWorkout(id);
-    } finally {
-      loading.value = false;
-    }
+    void loadPreview(id, true);
   },
   { immediate: true },
 );
@@ -47,11 +59,36 @@ const start = () => {
   if (props.routineId) emit("start", props.routineId);
 };
 
+const openExerciseDetail = (exerciseId: string) => {
+  open.value = false;
+  router.push({ name: "exercise-details", params: { id: exerciseId } });
+};
+
+const toggleC1rmEditor = (index: number) => {
+  editingC1rmIndex.value = editingC1rmIndex.value === index ? null : index;
+};
+
+const handleSetC1rm = async (exerciseId: string, next: number | null) => {
+  await setExerciseC1rm(exerciseId, next);
+  if (props.routineId) await loadPreview(props.routineId, false);
+};
+
+const handleResetC1rm = async (exerciseId: string) => {
+  await resetExerciseC1rm(exerciseId);
+  if (props.routineId) await loadPreview(props.routineId, false);
+};
+
 // ── Formatting ────────────────────────────────────────────────────────────────
 
 const STRUCTURE_LABELS: Record<SetStructure, string> = {
   straight: "Straight",
   topset_backoff: "Top Set",
+};
+
+const MODE_LABELS: Record<PeriodizationMode, string> = {
+  none: "None",
+  block: "Block",
+  dup: "DUP",
 };
 
 const ROLE_LABELS: Record<PrescribedSet["role"], string> = {
@@ -74,7 +111,8 @@ const groupSets = (sets: PrescribedSet[]): SetGroup[] => {
       last.set.role === set.role &&
       last.set.reps === set.reps &&
       last.set.rpe === set.rpe &&
-      last.set.weight === set.weight
+      last.set.weight === set.weight &&
+      last.set.provisional === set.provisional
     ) {
       last.count += 1;
     } else {
@@ -84,43 +122,45 @@ const groupSets = (sets: PrescribedSet[]): SetGroup[] => {
   return groups;
 };
 
+const isProvisionalGroup = (g: SetGroup): boolean =>
+  g.set.role === "backoff" && g.set.provisional === true;
+
 const groupLine = (g: SetGroup): string => {
   const parts = [`${g.count} × ${g.set.reps}`];
   if (g.set.rpe != null) parts.push(`@ RPE ${g.set.rpe}`);
-  parts.push(
-    g.set.weight != null
-      ? `| ${fmtWeight(g.set.weight)}`
-      : `| — ${weightUnit.value}`,
-  );
+  if (isProvisionalGroup(g)) {
+    parts.push(
+      g.set.weight != null ? `| ~${fmtWeight(g.set.weight)}` : "| from top set",
+    );
+  } else {
+    parts.push(
+      g.set.weight != null
+        ? `| ${fmtWeight(g.set.weight)}`
+        : `| — ${weightUnit.value}`,
+    );
+  }
   return parts.join(" ");
 };
+
+const hasProvisionalBackoff = (e: ExercisePreview): boolean =>
+  e.prescription.sets.some((s) => s.role === "backoff" && s.provisional);
 
 const c1rmLine = (e: ExercisePreview): string =>
   e.c1rm !== null ? fmtWeight(e.c1rm) : "Not calibrated";
 
-interface ArrowConfig {
-  direction: "up" | "down";
-  count: number;
-}
-
-const volumeArrow = computed<ArrowConfig | null>(() => {
-  const focus = preview.value?.periodization?.focus;
-  if (!focus) return null;
-  if (focus === "hypertrophy") return { direction: "up", count: 1 };
-  if (focus === "strength") return { direction: "down", count: 1 };
-  if (focus === "peaking") return { direction: "down", count: 1 };
-  if (focus === "deload") return { direction: "down", count: 2 };
-  return null;
+const periodizationCycleLabel = computed<string | null>(() => {
+  const p = preview.value?.periodization;
+  if (!p) return null;
+  const mode = MODE_LABELS[p.mode];
+  if (p.weekIndex != null && p.weekCount != null) {
+    return `${mode} · Week ${p.weekIndex + 1} of ${p.weekCount}`;
+  }
+  return mode;
 });
 
-const intensityArrow = computed<ArrowConfig | null>(() => {
-  const focus = preview.value?.periodization?.focus;
-  if (!focus) return null;
-  if (focus === "hypertrophy") return { direction: "down", count: 1 };
-  if (focus === "strength") return { direction: "up", count: 1 };
-  if (focus === "peaking") return { direction: "up", count: 2 };
-  if (focus === "deload") return { direction: "down", count: 2 };
-  return null;
+const focusProfileSummary = computed<string | null>(() => {
+  const profile = preview.value?.periodization?.profile;
+  return profile ? formatFocusProfile(profile) : null;
 });
 </script>
 
@@ -149,7 +189,7 @@ const intensityArrow = computed<ArrowConfig | null>(() => {
       </div>
 
       <template v-else-if="preview">
-        <!-- Periodization Focus Profile -->
+        <!-- Active Focus Profile -->
         <div
           v-if="preview.periodization"
           class="rounded-xl border p-4 flex flex-col gap-2.5"
@@ -169,35 +209,24 @@ const intensityArrow = computed<ArrowConfig | null>(() => {
               {{ FOCUS_META[preview.periodization.focus].label }}
             </span>
             <span
-              v-if="
-                preview.periodization.weekIndex != null &&
-                preview.periodization.weekCount != null
-              "
+              v-if="periodizationCycleLabel"
               class="text-xs font-bold text-text-h-light dark:text-text-h-dark"
             >
-              Week {{ preview.periodization.weekIndex + 1 }} of
-              {{ preview.periodization.weekCount }}
+              {{ periodizationCycleLabel }}
             </span>
           </div>
-          <div class="flex items-center justify-between gap-3 text-xs">
-            <span class="text-text-light dark:text-text-dark opacity-60"
-              >Volume</span
+          <div
+            v-if="focusProfileSummary"
+            class="flex items-center justify-between gap-3 text-xs"
+          >
+            <span class="text-text-light dark:text-text-dark opacity-60">
+              Focus profile
+            </span>
+            <span
+              class="font-mono font-semibold text-text-h-light dark:text-text-h-dark"
             >
-            <ModifierArrow
-              v-if="volumeArrow"
-              :direction="volumeArrow.direction"
-              :count="volumeArrow.count"
-            />
-          </div>
-          <div class="flex items-center justify-between gap-3 text-xs">
-            <span class="text-text-light dark:text-text-dark opacity-60"
-              >Intensity</span
-            >
-            <ModifierArrow
-              v-if="intensityArrow"
-              :direction="intensityArrow.direction"
-              :count="intensityArrow.count"
-            />
+              {{ focusProfileSummary }}
+            </span>
           </div>
           <div class="flex items-center justify-between gap-3 text-xs">
             <span class="text-text-light dark:text-text-dark opacity-60">
@@ -209,6 +238,13 @@ const intensityArrow = computed<ArrowConfig | null>(() => {
               {{ preview.periodization.workoutsThisWeek }}
             </span>
           </div>
+          <p
+            v-if="preview.periodization.isDeload"
+            class="text-[11px] leading-relaxed text-text-light dark:text-text-dark opacity-65 pt-0.5"
+          >
+            Deload week — reduced intensity &amp; volume on periodized
+            exercises; progression increments paused.
+          </p>
         </div>
         <p
           v-else
@@ -223,17 +259,44 @@ const intensityArrow = computed<ArrowConfig | null>(() => {
           :key="`${e.exerciseId}-${i}`"
           class="rounded-xl border border-border-light dark:border-border-dark bg-surface-light dark:bg-surface-dark p-4 flex flex-col gap-2.5"
         >
-          <div class="flex items-center justify-between gap-3">
-            <span
-              class="min-w-0 flex-1 font-bold text-sm text-text-h-light dark:text-text-h-dark truncate"
+          <div class="flex items-center justify-between gap-2">
+            <button
+              type="button"
+              class="min-w-0 flex-1 inline-flex items-center gap-1 text-left font-bold text-sm text-text-h-light dark:text-text-h-dark hover:text-accent cursor-pointer transition-colors duration-150"
+              title="Open exercise details"
+              @click="openExerciseDetail(e.exerciseId)"
             >
-              {{ e.name }}
-            </span>
-            <span
-              class="shrink-0 px-2 py-0.5 rounded-md bg-black/5 dark:bg-white/5 text-xs font-bold text-text-light dark:text-text-dark"
-            >
-              {{ STRUCTURE_LABELS[e.effectiveConfig.setStructure] }}
-            </span>
+              <span class="truncate">{{ e.name }}</span>
+              <svg
+                xmlns="http://www.w3.org/2000/svg"
+                width="14"
+                height="14"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="2.5"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                class="shrink-0 opacity-40"
+                aria-hidden="true"
+              >
+                <polyline points="9 18 15 12 9 6" />
+              </svg>
+            </button>
+            <div class="flex items-center gap-1.5 shrink-0">
+              <span
+                v-if="preview.periodization && !e.effectiveConfig.periodized"
+                class="px-2 py-0.5 rounded-md border border-border-light dark:border-border-dark text-[11px] font-semibold text-text-light dark:text-text-dark opacity-65"
+                title="Does not follow plan periodization"
+              >
+                Fixed
+              </span>
+              <span
+                class="px-2 py-0.5 rounded-md bg-black/5 dark:bg-white/5 text-xs font-bold text-text-light dark:text-text-dark"
+              >
+                {{ STRUCTURE_LABELS[e.effectiveConfig.setStructure] }}
+              </span>
+            </div>
           </div>
 
           <!-- Resulting prescription -->
@@ -249,28 +312,76 @@ const intensityArrow = computed<ArrowConfig | null>(() => {
                 {{ ROLE_LABELS[g.set.role] }}
               </span>
               <span
-                class="font-mono text-sm font-semibold text-text-h-light dark:text-text-h-dark"
+                class="font-mono text-sm font-semibold"
+                :class="
+                  isProvisionalGroup(g)
+                    ? 'italic text-text-light/70 dark:text-text-dark/70'
+                    : 'text-text-h-light dark:text-text-h-dark'
+                "
+                :title="
+                  isProvisionalGroup(g)
+                    ? 'Provisional — recalculates from your logged top set'
+                    : undefined
+                "
               >
                 {{ groupLine(g) }}
               </span>
             </div>
           </div>
 
-          <!-- Calculation inputs -->
+          <p
+            v-if="hasProvisionalBackoff(e)"
+            class="text-[11px] text-text-light dark:text-text-dark opacity-50"
+          >
+            {{
+              e.c1rm != null
+                ? "Back-off weights (~) recalculate live from your logged top set."
+                : "Back-off weights calculate live once you log your top set."
+            }}
+          </p>
+
+          <!-- Calculation inputs & manual c1RM control -->
           <div
-            class="border-t border-border-light dark:border-border-dark pt-2 flex flex-col gap-1 text-xs"
+            class="border-t border-border-light dark:border-border-dark pt-2 flex flex-col gap-1.5 text-xs"
           >
             <div class="flex items-center justify-between gap-3">
               <span class="flex items-center gap-1.5">
-                <span class="text-text-light dark:text-text-dark opacity-60"
-                  >c1RM</span
-                >
+                <span class="text-text-light dark:text-text-dark opacity-60">
+                  c1RM
+                </span>
                 <InfoIcon topic="c1rm" />
               </span>
-              <span class="font-mono text-text-h-light dark:text-text-h-dark">
-                {{ c1rmLine(e) }}
-              </span>
+              <div class="flex items-center gap-2">
+                <span class="font-mono text-text-h-light dark:text-text-h-dark">
+                  {{ c1rmLine(e) }}
+                </span>
+                <button
+                  type="button"
+                  class="rounded-md border border-border-light dark:border-border-dark px-2 py-0.5 text-[11px] font-bold text-text-light dark:text-text-dark hover:border-accent/50 hover:text-accent cursor-pointer transition-colors duration-150"
+                  @click="toggleC1rmEditor(i)"
+                >
+                  {{
+                    editingC1rmIndex === i
+                      ? "Done"
+                      : e.c1rm != null
+                        ? "Edit"
+                        : "Set"
+                  }}
+                </button>
+              </div>
             </div>
+
+            <ExerciseC1rmCard
+              v-if="editingC1rmIndex === i"
+              class="mt-1"
+              :exercise-name="e.name"
+              :c1rm="e.c1rm"
+              :bodyweight-factor="e.bodyweightFactor"
+              :current-bodyweight-kg="preview.bodyweightKg"
+              @set="handleSetC1rm(e.exerciseId, $event)"
+              @reset="handleResetC1rm(e.exerciseId)"
+            />
+
             <div
               v-if="e.bodyweightOffsetKg > 0"
               class="flex items-center justify-between gap-3"

@@ -67,8 +67,8 @@ const finishedWorkoutId = ref<string | null>(null);
 const exercisesMap = ref<Record<string, Exercise>>({});
 // Engine prescriptions for the running workout, SLOT-ALIGNED with the routine's
 // exercises (and hence with the tracker's initial cards). Duplicate slots of one
-// exercise carry their own entries — session fatigue can prescribe a later slot
-// lighter than the first, so folding by exerciseId would mis-render early slots.
+// exercise carry their own entries — each slot has its own set structure, reps,
+// RPE, and periodization opt-in, so folding by exerciseId would mis-render slots.
 const prescriptions = ref<(ExercisePrescription | null)[]>([]);
 // Live completed/pending counts projected from the tracker, driving the
 // finish-workout confirmation flow.
@@ -148,6 +148,7 @@ export function useActiveWorkout() {
     let r: Routine | null = null;
     const eMap: Record<string, Exercise> = {};
     let rx: (ExercisePrescription | null)[] = [];
+    const startTime = Date.now();
 
     // Captured once per session: prescriptions were rendered against this
     // bodyweight, so in-session transforms must use the same base.
@@ -162,12 +163,12 @@ export function useActiveWorkout() {
         for (const [id, e] of found) eMap[id] = e;
       }
 
-      // Resolve prescriptions before the workout becomes active so the
-      // tracker's rebuild sees them synchronously (no prefill race). The result
-      // is slot-aligned with r.exercises (and thus with the tracker's initial
-      // cards). A failing prescription must never block starting a workout.
+      // Resolve prescriptions (read-only) before the workout becomes active so
+      // the tracker's rebuild sees them synchronously (no prefill race). The
+      // result is slot-aligned with r.exercises (and thus with the tracker's
+      // initial cards). A failing prescription must never block starting.
       try {
-        rx = await prescribeWorkout(routineId);
+        rx = await prescribeWorkout(routineId, startTime);
       } catch (error) {
         console.error("YAFA: failed to prescribe workout", error);
       }
@@ -179,7 +180,7 @@ export function useActiveWorkout() {
     activeWorkout.value = {
       id: crypto.randomUUID(),
       routineId: routineId ?? "",
-      startTime: Date.now(),
+      startTime,
       exercises: (r?.exercises ?? []).map((ex) => ({
         exerciseId: ex.exerciseId,
         sets: [],
@@ -221,8 +222,8 @@ export function useActiveWorkout() {
   };
 
   /**
-   * Make sure an exercise added mid-session is in exercisesMap, so its custom
-   * RPE matrix and bodyweightFactor are honored (not silently defaulted).
+   * Make sure an exercise added mid-session is in exercisesMap, so its
+   * bodyweightFactor and metadata are honored (not silently defaulted).
    */
   const ensureExerciseLoaded = (exerciseId: string) => {
     if (exercisesMap.value[exerciseId]) return;
@@ -289,9 +290,8 @@ export function useActiveWorkout() {
         exercises: merged.filter((e) => e.sets.length || e.note),
       }),
     );
-    // Build the summary BEFORE persisting/learning: PR comparisons must see
-    // history without this session and use the pre-learning matrices. A failure
-    // here must never block saving the workout.
+    // Build the summary BEFORE persisting: PR comparisons must see history
+    // without this session. A failure here must never block saving the workout.
     let nextSummary: WorkoutSummary | null = null;
     try {
       nextSummary = await buildWorkoutSummary(completed, plannedCounts.value);

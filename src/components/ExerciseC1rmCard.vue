@@ -176,8 +176,8 @@ const confirmClear = () => {
             inputmode="decimal"
             :placeholder="`Enter c1RM in ${unitLabel}`"
             class="w-full rounded-lg border border-accent/50 bg-bg-light dark:bg-bg-dark pl-3 pr-11 py-2.5 font-mono text-sm text-text-h-light dark:text-text-h-dark focus:outline-none focus:ring-2 focus:ring-accent/40"
-            @keydown.enter.prevent="saveEdit"
-            @keydown.escape.prevent="cancelEdit"
+            @keydown.enter.prevent.stop="saveEdit"
+            @keydown.escape.prevent.stop="cancelEdit"
           />
           <span
             class="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 text-xs font-semibold text-text-light dark:text-text-dark opacity-50"

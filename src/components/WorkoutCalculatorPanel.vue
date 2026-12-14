@@ -86,9 +86,6 @@ const effectiveE1rm = computed(() =>
   ),
 );
 
-// The e1RM fed into the solver.
-const workingE1rm = computed(() => effectiveE1rm.value);
-
 const onSelect = (exercise: Exercise) => {
   selected.value = exercise;
   showPicker.value = false;
@@ -162,7 +159,7 @@ const missing = computed<"reps" | "weight" | "rpe" | null>(() => {
 });
 
 const calc = computed<CalcResult | null>(() => {
-  const e1rm = workingE1rm.value;
+  const e1rm = effectiveE1rm.value;
   if (!e1rm || !missing.value) return null;
 
   const m = matrix.value;
@@ -292,7 +289,7 @@ const onLogSet = () => {
     targetReps = repsNum.value!;
     targetWeight = toKg(weightNum.value!);
     targetRpe = rpe.value!;
-    e1rm = workingE1rm.value ?? manualE1rm.value ?? 0;
+    e1rm = effectiveE1rm.value ?? manualE1rm.value ?? 0;
   } else {
     if (!calc.value || !missing.value) return;
     const {
@@ -428,8 +425,8 @@ const onLogSet = () => {
         <line x1="12" y1="17" x2="12.01" y2="17" />
       </svg>
       <p class="text-xs leading-relaxed text-amber-600 dark:text-amber-400">
-        No history yet. Log an initial set in the Tracker to calibrate the
-        calculator for this exercise.
+        No training max (c1RM) yet. Log a set in the Tracker, set c1RM on the
+        exercise page, or enter all three values below.
       </p>
     </div>
 
@@ -459,7 +456,6 @@ const onLogSet = () => {
           Weight ({{ weightUnit }})
         </label>
         <input
-          ref="weightInput"
           v-model="weight"
           v-numpad="'decimal'"
           type="text"

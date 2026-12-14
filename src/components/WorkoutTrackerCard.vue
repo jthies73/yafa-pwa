@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref } from "vue";
+import { computed, ref } from "vue";
 import type { ExerciseCard } from "../composables/useWorkoutTracker";
 import { isDone } from "../composables/useWorkoutTracker";
 import WorkoutSetRow from "./WorkoutSetRow.vue";
@@ -41,6 +41,33 @@ const setState = (i: number): "finished" | "current" | "upcoming" => {
   const firstIncomplete = props.card.sets.findIndex((s) => !isDone(s));
   return i === firstIncomplete ? "current" : "upcoming";
 };
+
+const indexLabel = (i: number): string => {
+  const role = props.card.sets[i]?.target?.role;
+  if (role === "top") return "T";
+  if (role === "backoff") {
+    let n = 0;
+    for (let j = 0; j <= i; j++) {
+      if (props.card.sets[j]?.target?.role === "backoff") n += 1;
+    }
+    return `B${n}`;
+  }
+  return String(i + 1);
+};
+
+const provisionalHint = computed<string | null>(() => {
+  const provisional = props.card.sets.filter(
+    (s) =>
+      !isDone(s) &&
+      s.target?.role === "backoff" &&
+      s.target?.provisional === true,
+  );
+  if (!provisional.length) return null;
+  const hasEstimatedWeights = provisional.some((s) => s.target?.weight != null);
+  return hasEstimatedWeights
+    ? "Back-off weights (~) are provisional and update from your logged top set."
+    : "Log your top set to calculate back-off weights.";
+});
 
 const focusSet = (index: number, field: "reps" | "weight" = "reps") => {
   const row = rowRefs.value[index];
@@ -138,7 +165,7 @@ defineExpose({
         <div class="flex flex-col gap-2">
           <!-- Column labels -->
           <div class="flex items-center gap-2.5 px-0.5">
-            <span class="w-5 shrink-0" />
+            <span class="w-6 shrink-0" />
             <span
               class="flex-1 text-center text-xs font-bold uppercase tracking-wider text-text-light dark:text-text-dark opacity-40"
               >Reps</span
@@ -167,6 +194,7 @@ defineExpose({
             v-model:weight="set.weight"
             v-model:rpe="set.rpe"
             :index="setIndex + 1"
+            :index-label="indexLabel(setIndex)"
             :state="setState(setIndex)"
             :target="set.target"
             :has-proposal="proposalFlags?.[setIndex] ?? false"
@@ -178,6 +206,13 @@ defineExpose({
               (rect: DOMRect) => emit('open-proposal', setIndex, rect)
             "
           />
+
+          <p
+            v-if="provisionalHint"
+            class="px-1 pt-0.5 text-[11px] text-text-light dark:text-text-dark opacity-55"
+          >
+            {{ provisionalHint }}
+          </p>
 
           <!-- Add set -->
           <button
